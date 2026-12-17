@@ -47,7 +47,7 @@ Only cash/card payment applications release. Per bill item:
 import re
 from collections import defaultdict
 from datetime import date
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 CASH_CARD = 'cash_card'
 GIFT_CERTIFICATE = 'gift_certificate'
@@ -200,6 +200,35 @@ def _commission(
 # ---------------------------------------------------------------------
 
 _DOC_NO_RE = re.compile(r'\d{3,6}')
+
+
+# A store code written right before or after a bill number: "RWT 1001",
+# "RWT-1001", "1001/RWT", "RWT#1001". Only codes that really are stores count.
+_STORE_BEFORE_RE = re.compile(r'([A-Za-z]{2,6})[\s#:/.\-]*$')
+_STORE_AFTER_RE = re.compile(r'^[\s#:/.\-]*([A-Za-z]{2,6})(?![A-Za-z])')
+
+
+def bill_refs_in_note(note: Optional[str], store_codes: Optional[Set[str]] = None) -> List[Tuple[str, Optional[str]]]:
+    """(bill number, store code or None) for each bill number in the note, in
+    order, de-duplicated. A store code counts when it is written directly
+    before the number (preferred) or directly after it, and is a known code."""
+    if not note:
+        return []
+    text = str(note)
+    codes = {c.upper() for c in (store_codes or set()) if c}
+    out: List[Tuple[str, Optional[str]]] = []
+    for m in _DOC_NO_RE.finditer(text):
+        store = None
+        before = _STORE_BEFORE_RE.search(text[:m.start()])
+        after = _STORE_AFTER_RE.search(text[m.end():])
+        if before and before.group(1).upper() in codes:
+            store = before.group(1).upper()
+        elif after and after.group(1).upper() in codes:
+            store = after.group(1).upper()
+        ref = (m.group(0), store)
+        if ref not in out:
+            out.append(ref)
+    return out
 
 
 def doc_numbers_in_note(note: Optional[str]) -> List[str]:
@@ -653,13 +682,40 @@ def released_for_month(
     return out
 
 
+def _pick_named_bill(
+    same_no: List[Dict[str, Any]], hinted_store: Optional[str], payment_store: Optional[str],
+) -> Optional[Dict[str, Any]]:
+    """One bill for a number from the note, or None when it stays ambiguous."""
+    def at(store: Optional[str]) -> List[Dict[str, Any]]:
+        return [b for b in same_no if (b.get('store_code') or '').upper() == store]
+    if hinted_store:
+        hit = at(hinted_store)
+        if len(hit) == 1:
+            return hit[0]
+    if len(same_no) == 1:
+        return same_no[0]
+    if payment_store:
+        hit = at(payment_store)
+        if len(hit) == 1:
+            return hit[0]
+    return None
+
+
 def suggest_allocation(
     *,
     note: Optional[str],
     open_bills: List[Dict[str, Any]],
     budgets: List[Tuple[str, int]],
+    payment_store: Optional[str] = None,
+    store_codes: Optional[Set[str]] = None,
 ) -> List[Dict[str, Any]]:
     """Suggest bills for an unmapped payment.
+
+    Bill numbers repeat across stores, so a number in the note picks a bill
+    by, in order: the store written next to it in the note; else the only
+    bill with that number; else the one at the payment's store. Still more
+    than one → none is "named in note" (they fall back to oldest-first and
+    the user picks). `open_bills` rows carry `store_code`.
 
     `open_bills`: the customer's bills, each {bill_sid, doc_no,
     created_date, available} where `available` is the estimated amount
@@ -668,12 +724,15 @@ def suggest_allocation(
     payment's [(tender_category, amount), ...] — cash/card first, then the
     gift-certificate slice.
     """
-    named = doc_numbers_in_note(note)
-    by_no = {str(b['doc_no']): b for b in open_bills if b.get('doc_no') is not None}
+    by_no: Dict[str, List[Dict[str, Any]]] = {}
+    for b in open_bills:
+        if b.get('doc_no') is not None:
+            by_no.setdefault(str(b['doc_no']), []).append(b)
+    pay_store = (payment_store or '').upper() or None
     ordered: List[Tuple[Dict[str, Any], str]] = []
     seen = set()
-    for no in named:
-        b = by_no.get(no)
+    for no, hinted in bill_refs_in_note(note, store_codes):
+        b = _pick_named_bill(by_no.get(no, []), hinted, pay_store)
         if b is not None and b['bill_sid'] not in seen:
             ordered.append((b, 'note'))
             seen.add(b['bill_sid'])

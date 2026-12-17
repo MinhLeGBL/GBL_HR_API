@@ -123,6 +123,12 @@ released; its fix is part of the new engine.
   - Each payment has `assign_state` (`unmapped` | `draft` | `calculated` |
     `remake` | `conflict`), its draft `allocations`, its `conflicts`, and a
     `suggestion`: bills named in the cashier note first, then oldest.
+    Bill numbers repeat across stores, so a number in the note picks the
+    bill by: a store code written next to it ("RWT 1001", "1001/RWT");
+    else the only bill with that number; else the one at the payment's
+    store. Still ambiguous → not suggested as named; oldest-first applies
+    and the user picks. Only known store codes count ("HD 1001" is not a
+    store).
   - `bills` lists the assignable bills **without remaining amounts**.
   - The filter is `?state=`; it replaces `?status=`.
 - **Removed:**
@@ -172,7 +178,7 @@ shows the baseline (bills as recorded, no mappings applied).
 #### Tests
 
 - **New:**
-  - `test_calculation.py` (38)
+  - `test_calculation.py` (49, incl. store-aware suggestions)
   - `test_service_v3.py` (49, incl. the pre-first-run baseline)
   - `test_repository_and_store.py` (19)
 - **Removed** (`test(remove):`), because they tested the per-read replay,

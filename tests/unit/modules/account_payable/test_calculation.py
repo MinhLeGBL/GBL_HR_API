@@ -401,6 +401,47 @@ class TestSuggestions:
         assert [(s['bill_sid'], s['amount'], s['tender_category']) for s in out] == [
             ('B1', 2 * M, 'cash_card'), ('B1', 1 * M, 'gift_certificate')]
 
+    # Bill numbers repeat across stores: #1001 at RWD and at RWT, same customer.
+    TWO_STORES = [
+        {'bill_sid': 'D1', 'doc_no': '1001', 'store_code': 'RWD', 'created_date': '2026-01-01', 'available': 5 * M},
+        {'bill_sid': 'T1', 'doc_no': '1001', 'store_code': 'RWT', 'created_date': '2026-02-01', 'available': 5 * M},
+        {'bill_sid': 'T2', 'doc_no': '1002', 'store_code': 'RWT', 'created_date': '2026-03-01', 'available': 5 * M},
+    ]
+    STORES = {'RWD', 'RWT', 'TVL'}
+
+    def _first(self, note, payment_store=None):
+        out = calc.suggest_allocation(note=note, open_bills=self.TWO_STORES, budgets=[('cash_card', 3 * M)],
+                                      payment_store=payment_store, store_codes=self.STORES)
+        return (out[0]['bill_sid'], out[0]['reason'])
+
+    @pytest.mark.parametrize('note', ['RWT 1001', 'rwt-1001', 'tt hd RWT#1001', '1001 RWT', '1001/rwt'])
+    def test_store_written_in_the_note_wins(self, note):
+        assert self._first(note, payment_store='RWD') == ('T1', 'note')
+
+    def test_payment_store_breaks_the_tie(self):
+        assert self._first('tra 1001', payment_store='RWT') == ('T1', 'note')
+        assert self._first('tra 1001', payment_store='RWD') == ('D1', 'note')
+
+    def test_still_ambiguous_names_neither(self):
+        # Payment from a third store, no store in the note → oldest-first, user picks.
+        assert self._first('tra 1001', payment_store='TVL') == ('D1', 'oldest')
+
+    def test_unique_number_ignores_stores(self):
+        assert self._first('tra 1002', payment_store='RWD') == ('T2', 'note')
+
+    def test_unknown_store_hint_is_ignored(self):
+        # "HD" is not a store; the payment's store decides.
+        assert self._first('HD 1001', payment_store='RWT') == ('T1', 'note')
+
+    def test_hint_for_a_store_without_that_number_falls_back(self):
+        assert self._first('TVL 1001', payment_store='RWD') == ('D1', 'note')
+
+    def test_bill_refs_in_note(self):
+        assert calc.bill_refs_in_note('RWT 1001, 1002 rwd & HD 1003 / 1001 RWT', self.STORES) == [
+            ('1001', 'RWT'), ('1002', 'RWD'), ('1003', None)]
+        assert calc.bill_refs_in_note(None, self.STORES) == []
+        assert calc.bill_refs_in_note('RWTX 1001', self.STORES) == [('1001', None)]
+
     def test_doc_numbers_in_note(self):
         assert calc.doc_numbers_in_note('HD 1003, 1003 & 98 / 12345') == ['1003', '12345']
         assert calc.doc_numbers_in_note(None) == []

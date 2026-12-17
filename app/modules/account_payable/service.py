@@ -682,6 +682,9 @@ class AccountPayableService:
         for b in bills_out:
             if b['open'] and b['customer_sid']:
                 bills_by_customer.setdefault(b['customer_sid'], []).append(b)
+        # Store codes that may appear in cashier notes next to a bill number.
+        store_codes = {b['store_code'] for b in bills_out if b.get('store_code')} | {
+            p['doc_store_code'] for p in meta if p.get('doc_store_code')}
         doc_no_by_bill = {b['bill_sid']: b['doc_no'] for b in bills_out}
         for sid, b in snap_by_bill.items():
             doc_no_by_bill.setdefault(sid, b['doc_no'])
@@ -710,6 +713,7 @@ class AccountPayableService:
                 ]
                 suggestion = calc.suggest_allocation(
                     note=p.get('notes_lostdoc'), open_bills=candidates,
+                    payment_store=p.get('doc_store_code'), store_codes=store_codes,
                     budgets=[(calc.CASH_CARD, cash_amt), (calc.GIFT_CERTIFICATE, gift_amt)]
                     if (cash_amt + gift_amt) > 0 else [(calc.CASH_CARD, p['amount'])],
                 )
