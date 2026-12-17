@@ -501,3 +501,73 @@ class TestBillItems:
 
     def test_no_lines_is_not_found(self, svc, st):
         assert svc.get_bill_items('11').get('not_found') is True
+
+
+# ---------------------------------------------------------------------
+# Overview before the first Calculate: the baseline
+# ---------------------------------------------------------------------
+
+@pytest.fixture(autouse=True)
+def clear_baseline_cache():
+    service_mod._baseline_cache.update(at=0.0, snap=None)
+    yield
+    service_mod._baseline_cache.update(at=0.0, snap=None)
+
+
+class TestBaselineBeforeFirstRun:
+    """No successful run yet → the overview shows confirmed facts only:
+    every bill as recorded, returns applied, drafts/voids/remakes ignored."""
+
+    DRAFT = {'21': [{'bill_sid': '11', 'amount_applied': 50 * M, 'tender_category': 'cash_card', 'items': None}]}
+
+    def test_customers_ignore_drafts(self, svc, st):
+        st['load_drafts'].return_value = self.DRAFT
+        res = svc.get_customer_overview()
+        assert res['success']
+        by = {c['customer_sid']: c for c in res['data']['customers']}
+        assert by['C1']['owed'] == 50 * M           # the draft is not applied
+        assert by['C1']['unassigned'] == 70 * M      # both payments still unassigned
+        assert by['C2']['owed'] == 8 * M
+        assert [c['customer_sid'] for c in res['data']['customers']] == ['C1', 'C2']
+        assert res['data']['calc']['baseline'] is True
+        st['snap_customers'].assert_not_called()
+
+    def test_returns_are_applied(self, svc, st, repo):
+        repo.fetch_ledger_events.return_value = [
+            _row('11', '100', 50 * M, '2026-10-01'),
+            _row('31', '300', -5 * M, '2026-10-03', receipt_type=1, ref='11'),
+        ]
+        c1 = svc.get_customer_overview()['data']['customers'][0]
+        assert c1['owed'] == 45 * M
+
+    def test_voids_and_remakes_ignored(self, svc, st):
+        st['load_voids'].return_value = {'11': [{'void_id': '5', 'amount': 10 * M, 'reason': None,
+                                                 'voided_at': '2026-12-01', 'voided_by': 'm'}]}
+        st['load_remakes'].return_value = {'21': {'tagged_at': '2026-12-01', 'tagged_by': 'm'}}
+        detail = svc.get_bill_detail('11')
+        assert detail['success']
+        d = detail['data']
+        assert (d['remaining'], d['voided'], d['run_id']) == (50 * M, 0, None)
+        assert d['voids'][0]['pending'] is True
+
+    def test_statement_and_employees_work(self, svc, st):
+        stmt = svc.get_customer_statement('C1')
+        assert stmt['success']
+        assert stmt['data']['entries'][0]['type'] == 'bill'
+        assert stmt['data']['entries'][-1]['balance'] == 50 * M
+        assert svc.get_employee_overview()['success']
+        assert svc.get_employee_bills('E1') == {'success': True, 'data': []}
+
+    def test_cached_between_reads(self, svc, st, repo):
+        svc.get_customer_overview()
+        svc.get_customer_statement('C1')
+        assert repo.fetch_ledger_events.call_count == 1
+
+    def test_after_a_run_the_snapshot_is_read(self, svc, st, repo):
+        st['latest_run'].return_value = {'id': 3, 'run_at': 'x', 'run_by': 'm', 'log_cutoff_id': 0,
+                                          'ledger_max_post_date': None, 'summary': {}}
+        st['snap_customers'].return_value = [{'customer_sid': 'C1', 'owed': 1}]
+        res = svc.get_customer_overview()
+        assert res['data']['customers'] == [{'customer_sid': 'C1', 'owed': 1}]
+        assert res['data']['calc']['baseline'] is False
+        repo.fetch_ledger_events.assert_not_called()

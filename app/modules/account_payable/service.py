@@ -20,6 +20,8 @@ Workflow
 Returns are credits on their bill and release no commission. Gift-
 certificate money clears bills but releases nothing (CR #72).
 """
+import threading
+import time
 from contextlib import contextmanager
 from datetime import date
 from typing import Any, Dict, Iterator, List, Optional, Tuple
@@ -27,7 +29,15 @@ from typing import Any, Dict, Iterator, List, Optional, Tuple
 from app.core.database import get_postgres_connection
 from . import calculation as calc
 from . import store
+from .snapshot import DbSnapshot, MemorySnapshot
 from .repository import AccountPayableRepository, OracleLoadError
+
+
+# Baseline (before the first Calculate) is recomputed from Oracle at most
+# this often; it uses confirmed facts only, so no draft write invalidates it.
+_BASELINE_TTL_SECONDS = 60
+_baseline_lock = threading.Lock()
+_baseline_cache: Dict[str, Any] = {'at': 0.0, 'snap': None}
 
 
 def _today() -> date:
@@ -138,6 +148,9 @@ class AccountPayableService:
             'pending_changes':       store.pending_change_count(cur, cutoff),
             'new_ledger_docs_since': None,
             'last_failed':           None,
+            # True while no Calculate has succeeded: the overview then shows
+            # the baseline (bills as recorded, returns applied, no drafts).
+            'baseline':              last is None,
         }
         if last:
             info.update({
@@ -307,13 +320,32 @@ class AccountPayableService:
             return {}
 
     # ------------------------------------------------------------------
-    # Overview reads (latest snapshot)
+    # Overview reads (latest confirmed position)
     # ------------------------------------------------------------------
+    def _snapshot(self, cur):
+        """The last successful Calculate run, or — before any run — the
+        baseline: every bill as recorded, returns applied through their REF
+        link, and no drafts / voids / remakes (not confirmed yet)."""
+        run = store.latest_run(cur, 'success')
+        if run is not None:
+            return DbSnapshot(cur, run['id'])
+        with _baseline_lock:
+            cached = _baseline_cache['snap']
+            if cached is not None and time.monotonic() - _baseline_cache['at'] < _BASELINE_TTL_SECONDS:
+                return cached
+            inputs = self._load_inputs(cur, strict=False)
+            inputs.pop('ledger_max_post_date')
+            inputs.update(drafts={}, voids={}, remakes=[])
+            result = calc.calculate(**inputs, today=_today(), stop_on_conflict=False)
+            snap = MemorySnapshot(result)
+            _baseline_cache.update(at=time.monotonic(), snap=snap)
+            return snap
+
     def get_customer_overview(self) -> Dict[str, Any]:
         try:
             with self._tx() as cur:
                 info = self._calc_info(cur)
-                rows = store.snap_customers(cur, info['run_id']) if info['run_id'] else []
+                rows = self._snapshot(cur).customers()
             return {'success': True, 'data': {'customers': rows, 'calc': info}}
         except Exception as e:
             return {'success': False, 'error': f'customer overview failed: {e}'}
@@ -322,7 +354,7 @@ class AccountPayableService:
         try:
             with self._tx() as cur:
                 info = self._calc_info(cur)
-                rows = store.snap_employees(cur, info['run_id']) if info['run_id'] else []
+                rows = self._snapshot(cur).employees()
             return {'success': True, 'data': {'employees': rows, 'calc': info}}
         except Exception as e:
             return {'success': False, 'error': f'employee overview failed: {e}'}
@@ -331,12 +363,10 @@ class AccountPayableService:
         """One employee's open bills from the latest run, with their items."""
         try:
             with self._tx() as cur:
-                run = store.latest_run(cur, 'success')
-                if run is None:
-                    return {'success': True, 'data': []}
-                slices = store.snap_employee_bills(cur, run['id'], employee_code)
+                snap = self._snapshot(cur)
+                slices = snap.employee_bills(employee_code)
                 sids = [s['bill_sid'] for s in slices]
-                bills = {b['bill_sid']: b for b in store.snap_bills(cur, run['id'], bill_sids=sids)}
+                bills = {b['bill_sid']: b for b in snap.bills(bill_sids=sids)}
                 auto = store.load_auto_rates(cur, sids)
                 custom = store.load_custom_rates(cur, sids)
         except Exception as e:
@@ -382,19 +412,17 @@ class AccountPayableService:
         try:
             with self._tx() as cur:
                 info = self._calc_info(cur, with_ledger_count=False)
-                if not info['run_id']:
-                    return {'success': True, 'data': {'customer': None, 'entries': [], 'calc': info}}
-                run_id = info['run_id']
+                snap = self._snapshot(cur)
                 customer = next(
-                    (c for c in store.snap_customers(cur, run_id) if c['customer_sid'] == customer_sid),
+                    (c for c in snap.customers() if c['customer_sid'] == customer_sid),
                     None,
                 )
                 if customer is None:
                     return {'success': False, 'not_found': True,
                             'error': f'Customer {customer_sid} is not in the last calculation'}
-                bills = store.snap_bills(cur, run_id, customer_sid=customer_sid)
-                apps = store.snap_applications(cur, run_id, [b['bill_sid'] for b in bills])
-                pays = store.snap_payments(cur, run_id, customer_sid=customer_sid)
+                bills = snap.bills(customer_sid=customer_sid)
+                apps = snap.applications([b['bill_sid'] for b in bills])
+                pays = snap.payments(customer_sid=customer_sid)
         except Exception as e:
             return {'success': False, 'error': f'statement failed: {e}'}
 
@@ -438,16 +466,13 @@ class AccountPayableService:
         on file (`pending` = saved after the run)."""
         try:
             with self._tx() as cur:
-                run = store.latest_run(cur, 'success')
-                if run is None:
-                    return {'success': False, 'not_found': True,
-                            'error': 'No calculation has been run yet.'}
-                found = store.snap_bills(cur, run['id'], bill_sids=[bill_sid])
+                snap = self._snapshot(cur)
+                found = snap.bills(bill_sids=[bill_sid])
                 if not found:
                     return {'success': False, 'not_found': True,
                             'error': f'Bill {bill_sid} is not in the last calculation'}
                 bill = found[0]
-                apps = store.snap_applications(cur, run['id'], [bill_sid])
+                apps = snap.applications([bill_sid])
                 voids = store.load_voids(cur, bill_sid).get(bill_sid, [])
                 auto = store.load_auto_rates(cur, [bill_sid])
                 custom = store.load_custom_rates(cur, [bill_sid])
@@ -475,7 +500,7 @@ class AccountPayableService:
                 {**v, 'pending': v['void_id'] not in applied_void_ids}
                 for v in sorted(voids, key=lambda v: int(v['void_id']), reverse=True)
             ],
-            'run_id': run['id'],
+            'run_id': snap.run_id,
         }
         return {'success': True, 'data': data}
 

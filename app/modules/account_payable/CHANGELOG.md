@@ -108,7 +108,15 @@ released; its fix is part of the new engine.
     (works for bills posted after the last run)
 
   Each response carries `calc`: `{run_id, run_at, run_by, summary,
-  pending_changes, new_ledger_docs_since, last_failed}`.
+  pending_changes, new_ledger_docs_since, last_failed, baseline}`.
+- **Before the first successful Calculate** these reads (and `GET /bills/<sid>`)
+  show the **baseline** instead of an empty overview: the latest *confirmed*
+  position, computed in memory (`snapshot.MemorySnapshot`, cached 60 s,
+  nothing written) — every bill as recorded, returns applied through their
+  REF link, and **no** draft mappings, voids or remakes, since those are not
+  confirmed until a Calculate. `calc.baseline` is `true` while this applies;
+  `run_id` is `null`. After a run, the stored snapshot is read
+  (`snapshot.DbSnapshot`).
 - **`GET /bills/<sid>`** now reads the snapshot. It adds `applications`,
   `returned_revenue` per item, and `voids[].pending`.
 - **`GET /payments`** is now the Assign tab: `{payments, bills, calc}`.
@@ -159,13 +167,13 @@ mappings, 1 void and 1 remake.
 `deploy.yml` does not migrate. **After deploy, run
 `python scripts/database/init_db.py` on the server, then press Calculate
 once.** Until then commission uses the live fallback, and the overview
-shows "not calculated yet".
+shows the baseline (bills as recorded, no mappings applied).
 
 #### Tests
 
 - **New:**
   - `test_calculation.py` (38)
-  - `test_service_v3.py` (43)
+  - `test_service_v3.py` (49, incl. the pre-first-run baseline)
   - `test_repository_and_store.py` (19)
 - **Removed** (`test(remove):`), because they tested the per-read replay,
   the old queue and the bill-cap rules:
