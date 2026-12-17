@@ -3,6 +3,182 @@
 All notable changes to this module. Versioning per
 [CLAUDE.md → Branch & Version Conventions](../../../CLAUDE.md).
 
+## [3.0.0] — 2026-12-17
+
+### BREAKING — drafts + Calculate replace the live replay
+
+Assignments no longer count the moment they are saved. They are drafts.
+A manager presses **Calculate**, which replays every payment, return and
+void in date order and, only if every assignment fits, stores the result
+as a snapshot. Every read and commission's release read that snapshot.
+
+Version 2.6.0 (the date-order fix of the old live replay) was never
+released; its fix is part of the new engine.
+
+#### Why
+
+- **Order.** Before, every Retail Pro auto-linked document was applied
+  ahead of the manual assignments, whatever the dates. An earlier manual
+  payment could be left with a leftover that never reconciled.
+- **Returns released commission.** Only returns carry REF_SALE_SID (all 9
+  of them; 0 payments). They were replayed as cash payments.
+- **Everything was live.** Every read replayed the whole Oracle ledger.
+  A save took effect at once, before the person had finished. Loaders
+  failed open, returning `{}` silently. IN lists had no 1000-item guard,
+  and nothing took a lock.
+
+#### The engine — `calculation.py` (new, pure)
+
+- One chronological pass over all customers, by posting time, then
+  doc_no. All bills exist before the walk.
+- **Payment** (receipt_type 0): applies its REF link if it has one (none
+  today), then its saved rows in save order.
+- **Return** (receipt_type 1): a credit on its REF bill. Anything left
+  over is customer credit. It **releases no commission**.
+- **Voids** apply after all payments and returns, oldest first.
+- **Remake**-tagged payments are skipped.
+- **Conflicts block the run:**
+  - a row not fully applied;
+  - a bill that is not in the ledger;
+  - a void larger than what is left;
+  - a blocked REF link.
+
+  Each is listed with what was wanted and what was applied.
+- **Release maths unchanged** (CR #66/#69/#72), except for returns.
+  Returned lines are netted out of the bill (matched by UPC and employee),
+  and the proportional factor is `applied / (original − returned)`. A bill
+  paid off after a return releases exactly the kept items.
+- **Employees:** unpaid sales share = remaining × the employee's share of
+  the bill's net revenue. Held-back commission = the release maths on the
+  unpaid fraction.
+
+#### Drafts — `store.py` (new)
+
+- The assignment tables keep their schema; their rows are now drafts.
+- Every draft write appends a row to **`payable_change_log`** in the same
+  transaction. Pending changes = log rows after the last successful run.
+- Draft writes take `pg_advisory_xact_lock(hashtext('ap:'||payment))`, or
+  `'ap:bill:'||bill` for voids.
+- **`POST /reconcile` checks the payment side only:**
+  - the payment exists;
+  - the bills are charge bills of the payment's customer (unless
+    `allow_other_customer`);
+  - Σ ≤ the payment amount;
+  - the cash/card and gift-certificate caps, now always checked;
+  - priority items fit.
+
+  It does **not** check bill balances: Calculate does that, in date order.
+  An identical save is a no-op and is not logged.
+- **Void:** checked only against the bill's original amount. New
+  `DELETE /bills/<sid>/voids/<void_id>` removes one.
+- **Remake:** tagging drops the mapping. Saving a mapping on a tagged
+  payment is refused.
+
+#### Calculate — `POST /calculate` (manager)
+
+1. Takes a session advisory lock, `ap:calculate`. If another run holds it,
+   the response is 409 `busy`.
+2. Reads the drafts and the change-log cutoff in one REPEATABLE READ
+   transaction.
+3. Loads Oracle **strictly**: any failure aborts the run, and nothing is
+   written.
+4. **Conflict:** 409 `{data: {run_id, conflicts}}`. Only a `conflict` run
+   row is written, so the UI can show the list.
+5. **Success:** a `payable_calc_runs` row plus the snapshot tables:
+   - `payable_snap_bills`
+   - `payable_snap_applications` (payments, returns and voids; priority
+     items as JSONB)
+   - `payable_snap_payments`
+   - `payable_snap_release`
+   - `payable_snap_employees`
+   - `payable_snap_employee_bills`
+   - `payable_snap_customers`
+
+   The last 30 runs are kept.
+
+#### Endpoints
+
+- **New, reading the latest run:**
+  - `GET /calc/status`
+  - `GET /overview/customers`
+  - `GET /overview/employees`
+  - `GET /overview/employees/<code>/bills`
+  - `GET /customers/<sid>/statement`, a timeline with a running balance
+  - `GET /bills/<sid>/items`, the live Oracle lines for the item picker
+    (works for bills posted after the last run)
+
+  Each response carries `calc`: `{run_id, run_at, run_by, summary,
+  pending_changes, new_ledger_docs_since, last_failed}`.
+- **`GET /bills/<sid>`** now reads the snapshot. It adds `applications`,
+  `returned_revenue` per item, and `voids[].pending`.
+- **`GET /payments`** is now the Assign tab: `{payments, bills, calc}`.
+  - Each payment has `assign_state` (`unmapped` | `draft` | `calculated` |
+    `remake` | `conflict`), its draft `allocations`, its `conflicts`, and a
+    `suggestion`: bills named in the cashier note first, then oldest.
+  - `bills` lists the assignable bills **without remaining amounts**.
+  - The filter is `?state=`; it replaces `?status=`.
+- **Removed:**
+  - `GET /bills` (list)
+  - `GET /employees`
+  - `GET /employees/<code>/bills`, which moved under `/overview`
+  - the 501 stub
+  - the reconcile response's release-toast fields
+  - `blocked_auto_links` / `auto_link_blocked`
+
+#### Commission contract
+
+- `compute_released_for_month` returns the latest run's
+  `payable_snap_release` rows for the month, in the same shape.
+- Before the first run it falls back to an in-memory calculation of the
+  current drafts, with conflicting rows skipped.
+
+#### Repository
+
+- The replay is gone (`get_all_bills`, `build_bills`,
+  `_replay_charge_ledger_with_chronology`).
+- Every loader takes `strict`.
+- IN lists are sent in chunks of 900.
+- `ORACLE_ALL_CHARGE_LEDGER` selects `receipt_type`.
+- `ORACLE_BILL_ITEMS_BY_SID` takes `:item_type`: 1 for bills, 2 for
+  returned lines.
+- New `ORACLE_LEDGER_DOCS_SINCE`.
+
+#### Live check (2026-12-17, read-only)
+
+The new engine was run on production data against the old live replay.
+The ledger had 252 rows: 144 bills, 99 payments and 9 returns, with 25
+mappings, 1 void and 1 remake.
+
+- **Conflicts:** 0.
+- **Owed:** identical per customer and per bill (13,470,362,175).
+- **Release:** identical in every month except 2026-04, where employee
+  GH083 goes from 113,400 to 0. That was a return releasing commission.
+
+#### Deploy — schema change
+
+`deploy.yml` does not migrate. **After deploy, run
+`python scripts/database/init_db.py` on the server, then press Calculate
+once.** Until then commission uses the live fallback, and the overview
+shows "not calculated yet".
+
+#### Tests
+
+- **New:**
+  - `test_calculation.py` (38)
+  - `test_service_v3.py` (43)
+  - `test_repository_and_store.py` (19)
+- **Removed** (`test(remove):`), because they tested the per-read replay,
+  the old queue and the bill-cap rules:
+  - `test_account_payable_repository.py`
+  - `test_account_payable_service_queue.py`
+  - `test_account_payable_service_reads.py`
+  - `test_bill_voids.py`
+  - `test_payment_remakes.py`
+  - `test_released_accumulator.py`
+  - most classes in the writes, per-item, tender-split and
+    cross-endpoint files
+- **Kept:** the pure helpers (tender split, classifier, priority fill).
+
 ## [2.5.1] — 2026-07-06
 
 ### Fixed — CR #76: sale-with-paydown docs broke the tender-split invariant
