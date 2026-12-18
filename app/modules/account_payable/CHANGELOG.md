@@ -3,6 +3,28 @@
 All notable changes to this module. Versioning per
 [CLAUDE.md → Branch & Version Conventions](../../../CLAUDE.md).
 
+## [3.4.0] — 2026-12-18
+
+### Changed — a payment only pays bills posted on or before its own day
+
+User rule (2026-12-18): an outstanding bill always comes before the payment
+that pays it; a bill posted after the payment is not a valid target. (Until
+now the engine allowed prepayment.) Compared by day, so a bill and payment
+posted the same day are fine.
+
+- `calculation.bill_after_payment(bill_date, payment_date)`.
+- Engine: a draft row to a later bill is a new conflict
+  `bill_after_payment` (blocks Calculate; the preview / baseline skip it).
+- `GET /payments`: suggestions never offer a later bill (note or oldest).
+- `POST /reconcile`: refuses a later bill ("… was posted on …, after this
+  payment …"), also with "other customers" ticked.
+
+Production check (read-only, 2026-12-18): 0 of the 47 live draft rows map a
+payment to a later bill. No schema change.
+
+Tests: `TestDateOrder` (later bill → conflict, same day OK, preview skips),
+service (save refused, suggestion skips a later note-named bill).
+
 ## [3.3.0] — 2026-12-18
 
 ### Changed — returned items leave their bill; an exchange is a bill of its own

@@ -24,13 +24,15 @@ The model
 - **Remake**-tagged payments are skipped entirely.
 
 Everything is walked in one chronological pass over all customers
-(posting time, then doc number). All bills exist before the walk, so a
-payment may settle a bill posted after it (prepayment), as before.
+(posting time, then doc number). Since 3.4.0 a payment may only pay bills
+posted on or before its own date (user rule, 2026-12-18): a mapping to a
+later bill is a conflict.
 
 Conflicts block the run
 -----------------------
 A mapped amount that is not fully applied, a mapping to a bill that is not
-in the ledger, a void larger than what is left, or a blocked REF link.
+in the ledger or posted after the payment, a void larger than what is
+left, or a blocked REF link.
 Any one of them sets status 'conflict'; the caller writes nothing.
 
 Release maths (unchanged from CR #66, plus returns)
@@ -68,6 +70,7 @@ CONFLICT_UNKNOWN_BILL = 'unknown_bill'
 CONFLICT_VOID_EXCEEDS = 'void_exceeds_remaining'
 CONFLICT_VOID_UNKNOWN_BILL = 'void_unknown_bill'
 CONFLICT_REF_BLOCKED = 'ref_blocked'
+CONFLICT_BILL_AFTER_PAYMENT = 'bill_after_payment'
 
 
 # ---------------------------------------------------------------------
@@ -248,6 +251,12 @@ def return_credit_by_payment(ledger_rows: Iterable[Dict[str, Any]]) -> Dict[str,
                 'return_credit':     r['return_credit'],
             }
     return out
+
+
+def bill_after_payment(bill_date: Optional[str], payment_date: Optional[str]) -> bool:
+    """True when the bill was posted on a later day than the payment
+    (3.4.0: a payment only pays bills posted on or before its own day)."""
+    return bool(bill_date and payment_date and str(bill_date)[:10] > str(payment_date)[:10])
 
 
 def age_days(created_iso: Optional[str], today: date) -> int:
@@ -591,6 +600,13 @@ def calculate(
                 _conflict(
                     CONFLICT_UNKNOWN_BILL, ev, b_sid, want, 0,
                     'The assigned bill is not in the charge ledger.',
+                )
+                continue
+            if bill_after_payment(bill['date'], ev['date']):
+                _conflict(
+                    CONFLICT_BILL_AFTER_PAYMENT, ev, b_sid, want, 0,
+                    f'The bill was posted on {bill["date"]}, after this payment '
+                    f'({ev["date"]}). A payment can only pay bills posted before it.',
                 )
                 continue
             take = max(0, min(bill['remaining'], ev['remaining'], want))

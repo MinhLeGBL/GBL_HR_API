@@ -785,6 +785,7 @@ class AccountPayableService:
                 candidates = [
                     {**b, 'available': _available(b, sid) - claimed.get(b['bill_sid'], 0)}
                     for b in bills_by_customer.get(p['customer_sid'], [])
+                    if not calc.bill_after_payment(b['created_date'], p.get('payment_date'))
                 ]
                 suggestion = calc.suggest_allocation(
                     note=p.get('notes_lostdoc'), open_bills=candidates,
@@ -982,6 +983,11 @@ class AccountPayableService:
                     return {'success': False, 'error': (
                         f'Bill #{bill.get("doc_no")} belongs to another customer '
                         f'({bill.get("customer_name") or "?"}). Tick "other customers" to allow it.')}
+                if calc.bill_after_payment(bill.get('post_date_str'), payment.get('payment_date')):
+                    return {'success': False, 'error': (
+                        f'Bill #{bill.get("doc_no")} was posted on {bill.get("post_date_str")}, after '
+                        f'this payment ({payment.get("payment_date")}). A payment can only pay '
+                        'bills posted before it.')}
 
         # Priority items.
         to_write: List[Tuple[str, int, str, Optional[List[Tuple[str, int]]]]] = []
