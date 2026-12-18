@@ -307,13 +307,18 @@ def write_snapshot(cur, run_id: int, result: Dict[str, Any]) -> None:
         INSERT INTO payable_snap_bills
             (run_id, bill_sid, doc_no, store_code, customer_sid, customer_name,
              created_date, post_month, original, paid, returned, voided,
-             remaining, status, last_payment_date, sale_total_amt)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+             remaining, status, last_payment_date, sale_total_amt,
+             retail_pro_original, item_returns, exchange_of)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                %s, %s::jsonb, %s::jsonb)
     ''', [
         (run_id, b['bill_sid'], b['doc_no'], b['store'], b['customer_sid'],
          b['customer_name'], b['created_date'], b['post_month'], b['original'],
          b['paid'], b['returned'], b['voided'], b['remaining'], b['status'],
-         b['last_payment_date'], b['sale_total_amt'])
+         b['last_payment_date'], b['sale_total_amt'],
+         b.get('retail_pro_original', b['original']),
+         json.dumps(b['item_returns']) if b.get('item_returns') else None,
+         json.dumps(b['exchange_of']) if b.get('exchange_of') else None)
         for b in result['bills'].values()
     ])
     cur.executemany('''
@@ -392,7 +397,8 @@ def _iso(v: Any) -> Optional[str]:
 
 _BILL_COLS = ('bill_sid, doc_no, store_code, customer_sid, customer_name, created_date, '
               'post_month, original, paid, returned, voided, remaining, status, '
-              'last_payment_date, sale_total_amt')
+              'last_payment_date, sale_total_amt, retail_pro_original, item_returns, '
+              'exchange_of')
 
 
 def _bill(r) -> Dict[str, Any]:
@@ -402,7 +408,14 @@ def _bill(r) -> Dict[str, Any]:
         'original': int(r[7]), 'paid': int(r[8]), 'returned': int(r[9]),
         'voided': int(r[10]), 'remaining': int(r[11]), 'status': r[12],
         'last_payment_date': _iso(r[13]), 'sale_total_amt': int(r[14] or 0),
+        'retail_pro_original': int(r[15]) if r[15] is not None else int(r[7]),
+        'item_returns': _json(r[16]) or [],
+        'exchange_of': _json(r[17]),
     }
+
+
+def _json(v: Any) -> Any:
+    return json.loads(v) if isinstance(v, str) else v
 
 
 def snap_bills(
