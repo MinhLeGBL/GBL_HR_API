@@ -37,12 +37,12 @@ def _oracle(rows_per_call, columns):
 class TestRepository:
 
     def test_ledger_stringifies_sids(self):
-        factory, _ = _oracle([[(123456789012345678, 98765, 5, None)]],
+        factory, _ = _oracle([[(123456789012345678, 98765, 5, None)], []],
                              ['DOC_SID', 'CUSTOMER_SID', 'DOC_NO', 'REF_SALE_SID'])
         with patch(REPO_CONN, side_effect=factory):
             rows = AccountPayableRepository().fetch_ledger_events()
         assert rows == [{'doc_sid': '123456789012345678', 'customer_sid': '98765',
-                         'doc_no': '5', 'ref_sale_sid': None}]
+                         'doc_no': '5', 'ref_sale_sid': None, 'account_funded': 0}]
 
     def test_ledger_query_selects_receipt_type(self):
         assert 'receipt_type' in AccountPayableRepository().queries.ORACLE_ALL_CHARGE_LEDGER

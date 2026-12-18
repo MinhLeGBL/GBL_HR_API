@@ -278,6 +278,26 @@ class TestReconcileDraft:
         out = svc.reconcile('21', [{'bill_sid': '11', 'amount': 40 * M}])
         assert out['success'] is False and 'cash/card' in out['error']
 
+    def test_payment_carrying_a_return_credit_assigns_only_its_real_money(self, svc, st, repo):
+        """3.2.0: Retail Pro payment 50M, of which 20M was a return credit
+        already counted on its bill — only 30M can be assigned."""
+        from app.modules.account_payable import calculation as calc
+        rows = calc.fold_account_returns(
+            [_row('11', '100', 50 * M, '2026-10-01'),
+             {**_row('21', '200', -50 * M, '2026-10-05'), 'account_funded': 50 * M}],
+            [{'doc_sid': '31', 'doc_no': '300', 'doc_store_code': 'RWD', 'customer_sid': 'C1',
+              'customer_name': 'Alice', 'post_date': None, 'post_date_str': '2026-10-02',
+              'post_month': '2026-10', 'ref_sale_sid': '11', 'notes_lostdoc': None,
+              'account_net': -20 * M, 'charge_legs': 0, 'return_lines': 1}])
+        repo.fetch_ledger_events.return_value = rows
+        repo.get_tender_breakdowns.return_value = {'21': [
+            {'tender_name': 'Charge', 'amount': -50 * M},
+            {'tender_name': 'Payment on Account', 'amount': 50 * M},
+        ]}
+        out = svc.reconcile('21', [{'bill_sid': '11', 'amount': 31 * M}])
+        assert out['success'] is False and '30,000,000' in out['error']
+        assert svc.reconcile('21', [{'bill_sid': '11', 'amount': 30 * M}])['success'] is True
+
     def test_other_customer_needs_the_flag(self, svc, st):
         out = svc.reconcile('21', [{'bill_sid': '12', 'amount': 1 * M}])
         assert out['success'] is False and 'another customer' in out['error']
@@ -562,6 +582,38 @@ class TestPaymentsView:
         st['load_voids'].return_value = {'11': [{'void_id': 1, 'amount': 5 * M, 'reason': None,
                                                   'voided_at': '2026-12-01', 'voided_by': 'u'}]}
         assert [b['bill_sid'] for b in svc.get_payments()['data']['bills']] == ['12']
+
+    def test_payment_view_shows_real_money_and_drops_all_credit_payments(self, svc, st, repo):
+        from app.modules.account_payable import calculation as calc
+        ref = lambda sid, no, d, amt: {
+            'doc_sid': sid, 'doc_no': no, 'doc_store_code': 'RWD', 'customer_sid': 'C1',
+            'customer_name': 'Alice', 'post_date': None, 'post_date_str': d, 'post_month': d[:7],
+            'ref_sale_sid': '11', 'notes_lostdoc': None, 'account_net': -amt,
+            'charge_legs': 0, 'return_lines': 1}
+        repo.fetch_ledger_events.return_value = calc.fold_account_returns(
+            [_row('11', '1144', 590_403_200, '2024-11-18'),
+             {**_row('21', '1306', -590_403_200, '2024-12-26'), 'account_funded': 590_403_200},
+             _row('12', '678', 60 * M, '2024-06-01'),
+             {**_row('22', '700', -60 * M, '2024-06-19'), 'account_funded': 60 * M}],
+            [ref('31', '1175', '2024-11-25', 79_463_650),
+             {**ref('32', '697', '2024-06-18', 60 * M), 'ref_sale_sid': '12'}])
+        repo.get_charge_payments.return_value = [
+            self._meta('21', '1306', 590_403_200, d='2024-12-26'),
+            self._meta('22', '700', 60 * M, d='2024-06-19')]
+        repo.get_tender_breakdowns.return_value = {'21': [
+            {'tender_sid': 't1', 'tender_name': 'Charge', 'amount': -590_403_200},
+            {'tender_sid': 't2', 'tender_name': 'Payment on Account', 'amount': 590_403_200}]}
+        data = svc.get_payments()['data']
+        assert [p['payment_doc_no'] for p in data['payments']] == ['1306']
+        p = data['payments'][0]
+        assert (p['amount'], p['retail_pro_amount']) == (510_939_550, 590_403_200)
+        assert p['commission_releasing_amount'] == 510_939_550
+        assert p['return_credit']['returns'][0] == {
+            'doc_sid': '31', 'doc_no': '1175', 'date': '2024-11-25', 'bill_sid': '11',
+            'amount': 79_463_650, 'bill_doc_no': '1144'}
+        # The bill already shows the return: 590.4M − 79.46M.
+        assert next(b for b in data['bills'] if b['bill_sid'] == '11')['preview_remaining'] == 510_939_550
+        assert [(s['bill_sid'], s['amount']) for s in p['suggestion']] == [('11', 510_939_550)]
 
     def test_bad_state(self, svc, st):
         assert svc.get_payments(state='nope')['success'] is False
