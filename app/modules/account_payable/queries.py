@@ -278,7 +278,22 @@ class AccountPayableQueries:
     # GROUP BY collapses multi-Charge-row payment docs (a single document
     # can have 2-3 split tender rows) into one queue row with the summed
     # amount.
+    #
+    # Scope matches `ORACLE_ALL_CHARGE_LEDGER` exactly: every payment, of any
+    # age, of a customer with a charge bill in the last 24 months. It used to
+    # take only payments posted in the last 24 months, so older payments the
+    # ledger (and the statement) count were missing from the Assign tab — 23
+    # of 99 on 2026-12-18, 4 of them with drafts nobody could see or edit.
     ORACLE_CHARGE_PAYMENTS = """
+        WITH active_customers AS (
+            SELECT DISTINCT d.bt_cuid AS customer_sid
+            FROM rps.document d
+            JOIN rps.tender t ON t.doc_sid = d.sid
+                              AND t.tender_name = 'Charge'
+                              AND t.amount > 0
+            WHERE d.status = 4
+              AND d.invc_post_date >= ADD_MONTHS(SYSDATE, -24)
+        )
         SELECT
             d.SID                                       AS payment_doc_sid,
             d.DOC_NO                                    AS payment_doc_no,
@@ -296,7 +311,7 @@ class AccountPayableQueries:
         LEFT JOIN CUSTOMER c ON c.SID = d.BT_CUID
         WHERE d.STATUS = 4
           AND d.RECEIPT_TYPE = 0
-          AND d.invc_post_date >= ADD_MONTHS(SYSDATE, -24)
+          AND d.BT_CUID IN (SELECT customer_sid FROM active_customers)
         GROUP BY d.SID, d.DOC_NO, d.STORE_CODE, d.BT_CUID, c.FIRST_NAME,
                  d.NOTES_LOSTDOC, d.REF_SALE_SID, d.invc_post_date
         ORDER BY d.invc_post_date DESC

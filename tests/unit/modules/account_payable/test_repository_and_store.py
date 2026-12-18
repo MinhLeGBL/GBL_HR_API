@@ -176,3 +176,18 @@ class TestStore:
         store.lock_payment(cur, '21')
         assert "hashtext('ap:' || %s)" in cur.execute.call_args.args[0]
         assert cur.execute.call_args.args[1] == ('21',)
+
+
+def test_payment_list_has_the_ledger_scope():
+    """The Assign list and the ledger must cover the same payments: same
+    active-customer scope, and no date floor on the payment itself (a
+    24-month floor hid older payments the statement counts as unassigned)."""
+    from app.modules.account_payable.queries import AccountPayableQueries as Q
+
+    def cte(sql):
+        return ' '.join(sql.split('active_customers AS (', 1)[1].split(')', 1)[0].split())
+
+    assert cte(Q.ORACLE_CHARGE_PAYMENTS) == cte(Q.ORACLE_ALL_CHARGE_LEDGER)
+    main = Q.ORACLE_CHARGE_PAYMENTS.split('FROM DOCUMENT d', 1)[1]
+    assert 'ADD_MONTHS' not in main
+    assert 'active_customers' in main
