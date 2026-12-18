@@ -3,6 +3,34 @@
 All notable changes to this module. Versioning per
 [CLAUDE.md → Branch & Version Conventions](../../../CLAUDE.md).
 
+## [3.1.0] — 2026-12-18
+
+### Added — draft preview in the Assign tab
+
+Drafts still count only after **Calculate**, but the Assign tab now sees
+what they would do. `GET /payments` dry-runs the Calculate engine over every
+current draft, void and remake in date order (balances only — no item or
+rate reads, nothing written) and returns:
+
+- `bills[].preview_remaining` — what the bill would still owe after all
+  current drafts (and confirmed history, returns and voids).
+- `payments[].allocations[].preview_applied` — how much of that draft row
+  the preview could actually apply (less than `amount` when earlier
+  payments already paid the bill — what Calculate would flag).
+
+The frontend hides bills other drafts fully clear and shows the after-drafts
+amount on partly cleared ones; for the selected payment it adds back the
+payment's own `preview_applied`, so its own draft never hides its bills.
+
+Suggestions now use the same preview (`preview_remaining` + the payment's
+own applied amount) instead of "last run remaining minus changed drafts",
+so they respect date order, returns and voids.
+
+Tests: `test_service_v3.py` (+3: remaining after other drafts with the
+suggestion following it and nothing written; date order and partial fit;
+voids counted, remakes skipped). Additive response fields — no breaking
+change, no schema change.
+
 ## [3.0.1] — 2026-12-18
 
 ### Fixed — Assign tab missed payments older than 24 months

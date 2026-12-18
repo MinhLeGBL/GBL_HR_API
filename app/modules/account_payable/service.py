@@ -624,6 +624,7 @@ class AccountPayableService:
             info = self._calc_info(cur, with_ledger_count=False)
             drafts = store.load_drafts(cur)
             remakes = store.load_remakes(cur)
+            voids = store.load_voids(cur)
             run_id = info['run_id']
             last_cutoff = 0
             snap_by_bill: Dict[str, Dict[str, Any]] = {}
@@ -646,6 +647,23 @@ class AccountPayableService:
             if c.get('payment_doc_sid'):
                 conflicts_by_payment.setdefault(c['payment_doc_sid'], []).append(c)
 
+        # Preview: the Calculate engine dry-run over every current draft,
+        # void and remake, in date order. Balances only (no items/rates, so
+        # no Oracle item reads); nothing is written. Assign shows bills as
+        # they would stand after the drafts, and suggestions use the same.
+        preview = calc.calculate(
+            ledger_rows=ledger, drafts=drafts, voids=voids, remakes=list(remakes.keys()),
+            bill_items=[], return_items=[], auto_rates={}, custom_rates={},
+            today=_today(), stop_on_conflict=False,
+        )
+        preview_remaining = {sid: int(b['remaining']) for sid, b in preview['bills'].items()}
+        preview_applied: Dict[Tuple[str, str, str], int] = {}
+        for a in preview['applications']:
+            if a['kind'] != 'payment':
+                continue
+            k = (str(a['doc_sid']), str(a['bill_sid']), a['tender_category'])
+            preview_applied[k] = preview_applied.get(k, 0) + int(a['amount'])
+
         # Bills that can be assigned: open in the last run, new since it,
         # or already named by a draft.
         drafted_bills = {r['bill_sid'] for rows in drafts.values() for r in rows}
@@ -663,23 +681,15 @@ class AccountPayableService:
                 'created_date':  r.get('post_date_str'),
                 'original':      int(r.get('charge_amount') or 0),
                 'open':          snap is None or snap['remaining'] > 0,
+                'preview_remaining': preview_remaining.get(sid, int(r.get('charge_amount') or 0)),
             })
         bills_out.sort(key=lambda b: (b['created_date'] or '', calc._doc_no_key(b['doc_no'])))
 
-        # Estimated availability per bill — suggestions only, never shown.
-        pending_by_bill: Dict[str, int] = {}
-        for pay_sid, rows in drafts.items():
-            if run_id and pay_sid not in changed:
-                continue
-            for r in rows:
-                pending_by_bill[r['bill_sid']] = pending_by_bill.get(r['bill_sid'], 0) + r['amount_applied']
-
         def _available(b: Dict[str, Any], exclude_pay: str) -> int:
-            snap = snap_by_bill.get(b['bill_sid'])
-            base = snap['remaining'] if snap else b['original']
-            own = sum(r['amount_applied'] for r in drafts.get(exclude_pay, [])
-                      if r['bill_sid'] == b['bill_sid'] and (not run_id or exclude_pay in changed))
-            return base - (pending_by_bill.get(b['bill_sid'], 0) - own)
+            """What is left on the bill after every draft but this payment's own."""
+            own = sum(v for (pay, bill, _t), v in preview_applied.items()
+                      if pay == exclude_pay and bill == b['bill_sid'])
+            return b['preview_remaining'] + own
 
         bills_by_customer: Dict[str, List[Dict[str, Any]]] = {}
         for b in bills_out:
@@ -748,6 +758,10 @@ class AccountPayableService:
                         'amount':          r['amount_applied'],
                         'tender_category': r['tender_category'],
                         'items':           [i['upc'] for i in r['items']] if r['items'] else None,
+                        # What the preview could actually apply (less than
+                        # `amount` when earlier payments already paid the bill).
+                        'preview_applied': preview_applied.get(
+                            (sid, r['bill_sid'], r['tender_category']), 0),
                     }
                     for r in my_drafts
                 ],
