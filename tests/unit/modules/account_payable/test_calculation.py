@@ -120,11 +120,25 @@ class TestDateOrder:
                   drafts={'LATE': [draft('X', 5 * M)], 'EARLY': [draft('X', 5 * M)]})
         assert out['conflicts'][0]['payment_doc_sid'] == 'LATE'
 
-    def test_payment_can_settle_a_later_bill(self):
+    def test_payment_cannot_pay_a_later_bill(self):
+        # 3.4.0 (user rule): a bill must be posted on or before the payment.
         out = run([pay('P', '1', 3 * M, '2026-01-01'), bill('B', '2', 3 * M, '2026-02-01')],
+                  drafts={'P': [draft('B', 3 * M)]})
+        assert out['status'] == 'conflict'
+        c = out['conflicts'][0]
+        assert (c['kind'], c['doc_no'], c['wanted'], c['applied']) == (
+            calc.CONFLICT_BILL_AFTER_PAYMENT, '2', 3 * M, 0)
+
+    def test_same_day_bill_is_fine(self):
+        out = run([bill('B', '2', 3 * M, '2026-01-01'), pay('P', '1', 3 * M, '2026-01-01')],
                   drafts={'P': [draft('B', 3 * M)]})
         assert out['status'] == 'success'
         assert out['bills']['B']['remaining'] == 0
+
+    def test_preview_skips_a_later_bill(self):
+        out = run([pay('P', '1', 3 * M, '2026-01-01'), bill('B', '2', 3 * M, '2026-02-01')],
+                  drafts={'P': [draft('B', 3 * M)]}, stop_on_conflict=False)
+        assert out['bills']['B']['remaining'] == 3 * M
 
 
 class TestConflicts:
