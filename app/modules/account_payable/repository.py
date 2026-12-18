@@ -165,8 +165,9 @@ class AccountPayableRepository:
     # Payment receipts
     # ------------------------------------------------------------------
     def get_charge_payments(self, strict: bool = False) -> List[Dict[str, Any]]:
-        """Charge payment receipts (receipt_type 0, negative Charge) in the
-        past 24 months, one row per doc with the summed magnitude."""
+        """Charge payment receipts (receipt_type 0, negative Charge), one row
+        per doc with the summed magnitude. Same customer scope as the ledger
+        (charge bill in the last 24 months), payments of any age."""
         rows = self._query(
             self.queries.ORACLE_CHARGE_PAYMENTS, None, what='charge payments', strict=strict,
         )

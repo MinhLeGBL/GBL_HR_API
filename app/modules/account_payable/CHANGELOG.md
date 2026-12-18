@@ -3,6 +3,24 @@
 All notable changes to this module. Versioning per
 [CLAUDE.md → Branch & Version Conventions](../../../CLAUDE.md).
 
+## [3.0.1] — 2026-12-18
+
+### Fixed — Assign tab missed payments older than 24 months
+
+`ORACLE_CHARGE_PAYMENTS` (the Assign tab's list) took only payments posted
+in the last 24 months, while the ledger behind the overview, statement and
+Calculate takes **every** document of a customer with a charge bill in the
+last 24 months. Older payments showed as "unassigned" in a customer's
+statement but could not be found in Assign — 23 of 99 in production on
+2026-12-18 (e.g. Phan Lan Phuong's #554 of 2024-05-05), 4 of them with
+drafts saved before they aged out (#1039, #1070, #1088, #1130) that could
+no longer be seen or edited. The list now uses the ledger's own
+`active_customers` scope, with no date floor on the payment itself.
+Production check after the change: 99 ledger payments, 99 listed.
+
+- Test: `test_repository_and_store.py::test_payment_list_has_the_ledger_scope`.
+- No schema change.
+
 ## [3.0.0] — 2026-12-17
 
 ### BREAKING — drafts + Calculate replace the live replay
