@@ -113,6 +113,9 @@ class MemorySnapshot:
             'voided': int(b['voided']), 'remaining': int(b['remaining']), 'status': b['status'],
             'last_payment_date': b['last_payment_date'],
             'sale_total_amt': int(b.get('sale_total_amt') or 0),
+            'retail_pro_original': int(b.get('retail_pro_original', b['original'])),
+            'item_returns': list(b.get('item_returns') or []),
+            'exchange_of': b.get('exchange_of'),
         }
 
     def bills(self, *, customer_sid: Optional[str] = None,

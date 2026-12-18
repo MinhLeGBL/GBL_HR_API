@@ -250,7 +250,22 @@ class AccountPayableQueries:
                                                      AS charge_legs,
             (SELECT COUNT(*) FROM rps.document_item di
               WHERE di.doc_sid = d.sid AND di.item_type = 2)
-                                                     AS return_lines
+                                                     AS return_lines,
+            (SELECT NVL(SUM(t.amount), 0) FROM rps.tender t
+              WHERE t.doc_sid = d.sid AND t.tender_name = 'Charge')
+                                                     AS charge_net,
+            -- Same value basis as ORACLE_BILL_ITEMS_BY_SID.revenue_with_vat.
+            (SELECT NVL(SUM(ROUND(di.qty * di.price, 0)), 0) FROM rps.document_item di
+              WHERE di.doc_sid = d.sid AND di.item_type = 2)
+                                                     AS returned_value,
+            (SELECT NVL(SUM(ROUND(di.qty * di.price, 0)), 0) FROM rps.document_item di
+              WHERE di.doc_sid = d.sid AND di.item_type = 1)
+                                                     AS sold_value,
+            -- Money paid on the doc itself (cash, card, gift certificate, …).
+            (SELECT NVL(SUM(t.amount), 0) FROM rps.tender t
+              WHERE t.doc_sid = d.sid
+                AND t.tender_name NOT IN ('Charge', 'Payment on Account'))
+                                                     AS other_tenders
         FROM rps.document d
         JOIN active_customers ac ON ac.customer_sid = d.bt_cuid
         LEFT JOIN rps.customer c ON c.sid = d.bt_cuid
@@ -563,6 +578,14 @@ class AccountPayableQueries:
             PRIMARY KEY (run_id, bill_sid)
         )
     """
+    # 3.3.0: what Retail Pro recorded, the item returns taken off the bill
+    # and, for an exchange, the bill it came from.
+    ALTER_SNAP_BILLS_RETURNS = """
+        ALTER TABLE payable_snap_bills
+            ADD COLUMN IF NOT EXISTS retail_pro_original BIGINT,
+            ADD COLUMN IF NOT EXISTS item_returns        JSONB,
+            ADD COLUMN IF NOT EXISTS exchange_of         JSONB
+    """
     CREATE_SNAP_BILLS_CUSTOMER_INDEX = """
         CREATE INDEX IF NOT EXISTS idx_payable_snap_bills_customer
             ON payable_snap_bills(run_id, customer_sid)
@@ -675,6 +698,7 @@ class AccountPayableQueries:
         'CREATE_CALC_RUNS_STATUS_INDEX',
         'CREATE_SNAP_BILLS_TABLE',
         'CREATE_SNAP_BILLS_CUSTOMER_INDEX',
+        'ALTER_SNAP_BILLS_RETURNS',
         'CREATE_SNAP_APPLICATIONS_TABLE',
         'CREATE_SNAP_APPLICATIONS_INDEX',
         'CREATE_SNAP_PAYMENTS_TABLE',

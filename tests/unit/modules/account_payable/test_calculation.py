@@ -477,69 +477,149 @@ def test_bill_status(original, remaining, status):
 
 
 # ----------------------------------------------------------------------
-# 3.2.0 — returns credited to the customer's account
+# 3.3.0 — returned items leave their bill; an exchange is its own bill
 # ----------------------------------------------------------------------
 
-def ref_doc(sid, no, ref, d, account_net, cust='C1', charge_legs=0, return_lines=1):
+def ref_doc(sid, no, ref, d, *, returned=0, sold=0, account_net=0, charge_net=0,
+            other=0, cust='C1', return_lines=None):
     return {'doc_sid': sid, 'doc_no': no, 'doc_store_code': 'RWD', 'customer_sid': cust,
             'customer_name': 'Alice', 'post_date': None, 'post_date_str': d, 'post_month': d[:7],
             'ref_sale_sid': ref, 'notes_lostdoc': None, 'account_net': account_net,
-            'charge_legs': charge_legs, 'return_lines': return_lines}
+            'charge_legs': 1 if charge_net else 0, 'charge_net': charge_net,
+            'return_lines': (1 if returned else 0) if return_lines is None else return_lines,
+            'returned_value': returned, 'sold_value': sold, 'other_tenders': other}
 
 
 def funded(row, amount):
     return {**row, 'account_funded': amount}
 
 
-class TestAccountReturns:
-    """Retail Pro puts some return credits in the customer's account, then
-    pays the debt from the account for the full original amount (e.g. bill
-    #1144 590.4M, exchange #1175 −79.46M to the account, payment #1306
-    590.4M = 79.46M credit + 510.94M transfer)."""
+def by_sid(rows):
+    return {r['doc_sid']: r for r in rows}
+
+
+class TestFoldReturns:
+    """Le Thao An: bill #1144 590,403,200 (18/11/2024). Exchange #1175
+    (25/11) returned 3 items worth 141,235,150 and took 2 new ones worth
+    61,771,500; Retail Pro put the net 79,463,650 in her account. #1306
+    (26/12) paid 590,403,200 from the account (79.46M of it that credit).
+    User (2026-12-18): #1144 keeps only the kept items, #1175 is its own
+    bill for the 2 new items, and #1306 is worth 510,939,550."""
 
     def _le_thao_an(self):
         ledger = [
             bill('B', '1144', 590_403_200, '2024-11-18'),
             funded(pay('P', '1306', 590_403_200, '2024-12-26'), 590_403_200),
         ]
-        refs = [ref_doc('X', '1175', 'B', '2024-11-25', -79_463_650, return_lines=3)]
-        return calc.fold_account_returns(ledger, refs)
+        refs = [ref_doc('X', '1175', 'B', '2024-11-25', returned=141_235_150,
+                        sold=61_771_500, account_net=-79_463_650, return_lines=3)]
+        return calc.fold_returns(ledger, refs)
 
-    def test_return_lowers_the_debt_and_the_payment_keeps_only_real_money(self):
-        rows = self._le_thao_an()
-        x = next(r for r in rows if r['doc_sid'] == 'X')
-        assert (x['charge_amount'], x['receipt_type'], x['ref_sale_sid']) == (-79_463_650, 1, 'B')
-        p = next(r for r in rows if r['doc_sid'] == 'P')
+    def test_two_bills_kept_items_and_new_items(self):
+        rows = by_sid(self._le_thao_an())
+        b, x, p = rows['B'], rows['X'], rows['P']
+        assert (b['charge_amount'], b['retail_pro_charge']) == (449_168_050, 590_403_200)
+        assert b['item_returns'] == [{'doc_sid': 'X', 'doc_no': '1175', 'date': '2024-11-25',
+                                      'value': 141_235_150, 'amount': 141_235_150}]
+        assert (x['charge_amount'], x['retail_pro_charge'], x['receipt_type']) == (61_771_500, 0, 0)
+        assert x['exchange_of'] == {'bill_sid': 'B', 'doc_no': '1144'}
         assert (p['charge_amount'], p['retail_pro_charge']) == (-510_939_550, -590_403_200)
         assert p['return_credit'] == {'amount': 79_463_650, 'returns': [
             {'doc_sid': 'X', 'doc_no': '1175', 'date': '2024-11-25', 'bill_sid': 'B', 'amount': 79_463_650}]}
-        assert calc.return_credit_by_payment(rows) == {'P': {
-            'retail_pro_amount': 590_403_200, 'amount': 510_939_550, 'return_credit': p['return_credit']}}
 
-        out = run(rows, drafts={'P': [draft('B', 510_939_550)]})
+    def test_the_payment_clears_both_bills(self):
+        out = run(self._le_thao_an(),
+                  drafts={'P': [draft('B', 449_168_050), draft('X', 61_771_500)]})
         assert out['status'] == 'success'
-        b = out['bills']['B']
-        assert (b['returned'], b['paid'], b['remaining']) == (79_463_650, 510_939_550, 0)
-        assert [(a['kind'], a['doc_no'], a['amount']) for a in out['applications']] == [
-            ('return', '1175', 79_463_650), ('payment', '1306', 510_939_550)]
+        assert {k: (b['original'], b['remaining']) for k, b in out['bills'].items()} == {
+            'B': (449_168_050, 0), 'X': (61_771_500, 0)}
+        assert out['bills']['B']['retail_pro_original'] == 590_403_200
+        assert out['summary']['total_owed'] == 0
 
-    def test_the_old_full_mapping_would_not_fit(self):
+    def test_the_old_full_mapping_does_not_fit(self):
         out = run(self._le_thao_an(), drafts={'P': [draft('B', 590_403_200)]})
         assert out['status'] == 'conflict'
 
-    def test_a_payment_made_only_of_return_credit_has_nothing_to_assign(self):
-        ledger = [bill('B', '678', 60 * M, '2024-06-01'),
-                  funded(pay('P', '700', 60 * M, '2024-06-19'), 60 * M)]
-        rows = calc.fold_account_returns(ledger, [ref_doc('X', '697', 'B', '2024-06-18', -60 * M)])
-        assert next(r for r in rows if r['doc_sid'] == 'P')['charge_amount'] == 0
+    def test_pure_return_credited_to_charge_shrinks_the_bill(self):
+        # #691 → #678: Charge −15.27M. No return line, no credit: a smaller bill.
+        ledger = [bill('B', '678', 326_772_300, '2024-06-01'),
+                  ret('R', '691', 15_271_950, '2024-06-17', ref='B')]
+        rows = calc.fold_returns(ledger, [ref_doc('R', '691', 'B', '2024-06-17',
+                                                  returned=15_271_950, charge_net=-15_271_950)])
+        assert [r['doc_sid'] for r in rows] == ['B']
         out = run(rows)
-        assert out['bills']['B']['remaining'] == 0
+        assert (out['bills']['B']['original'], out['bills']['B']['returned']) == (311_500_350, 0)
+        assert out['summary']['customer_credit'] == 0
+
+    def test_return_to_the_account_and_a_payment_made_only_of_it(self):
+        # #697 → #678 into the account; #700 paid 60M from the account.
+        ledger = [bill('B', '678', 100 * M, '2024-06-01'),
+                  funded(pay('P', '700', 60 * M, '2024-06-19'), 60 * M)]
+        rows = by_sid(calc.fold_returns(ledger, [ref_doc('X', '697', 'B', '2024-06-18',
+                                                         returned=60 * M, account_net=-60 * M)]))
+        assert rows['B']['charge_amount'] == 40 * M
+        assert rows['P']['charge_amount'] == 0
+        assert 'X' not in rows
+        out = run(list(rows.values()))
+        assert out['bills']['B']['remaining'] == 40 * M
         assert 'P' not in {p['doc_sid'] for p in out['payments']}
 
-    def test_unused_or_spent_credit_still_lowers_the_debt(self):
-        rows = calc.fold_account_returns([bill('B', '3067', 20 * M, '2025-10-01')],
-                                         [ref_doc('X', '3614', 'B', '2025-12-31', -9 * M)])
-        assert run(rows)['bills']['B']['remaining'] == 11 * M
+    def test_exchange_with_a_charge_leg_becomes_the_value_of_its_new_items(self):
+        # #396 → #391: returned 33.0M, took 34.83M, Charge +1.82M.
+        ledger = [bill('B', '391', 63_365_800, '2024-03-01'),
+                  bill('E', '396', 1_824_750, '2024-03-21', ref='B')]
+        rows = by_sid(calc.fold_returns(ledger, [ref_doc(
+            'E', '396', 'B', '2024-03-21', returned=33_002_950, sold=34_827_700,
+            charge_net=1_824_750)]))
+        assert rows['B']['charge_amount'] == 30_362_850
+        assert (rows['E']['charge_amount'], rows['E']['retail_pro_charge']) == (34_827_700, 1_824_750)
+        assert rows['B']['charge_amount'] + rows['E']['charge_amount'] == 63_365_800 + 1_824_750
+
+    def test_even_exchange_with_no_tender(self):
+        # #3063 → #3028: one item swapped for one of the same value.
+        ledger = [bill('B', '3028', 130_975_650, '2025-09-01')]
+        rows = by_sid(calc.fold_returns(ledger, [ref_doc(
+            'X', '3063', 'B', '2025-09-05', returned=12_645_500, sold=12_645_500)]))
+        assert (rows['B']['charge_amount'], rows['X']['charge_amount']) == (118_330_150, 12_645_500)
+
+    def test_bill_mostly_paid_at_sale_caps_the_reduction(self):
+        # #3875 → #3573 (charge only 328,850): returned 24.41M, took 18.31M,
+        # 6.10M to the account. Only 328,850 of the return was debt; the rest
+        # was real money that paid the new item, so no new bill, and only
+        # 328,850 of the deposit is stripped from a later account payment.
+        ledger = [bill('B', '3573', 328_850, '2025-11-01'),
+                  funded(pay('P', '9', 6_103_000, '2026-01-10'), 6_103_000)]
+        rows = by_sid(calc.fold_returns(ledger, [ref_doc(
+            'X', '3875', 'B', '2025-12-29', returned=24_412_850, sold=18_309_850,
+            account_net=-6_103_000)]))
+        assert rows['B']['charge_amount'] == 0
+        assert 'X' not in rows
+        assert rows['P']['charge_amount'] == -(6_103_000 - 328_850)
+
+    def test_several_returns_on_one_bill_add_up(self):
+        ledger = [bill('B', '1729', 79_317_900, '2025-05-20'),
+                  bill('E', '1750', 37_584_000, '2025-05-24', ref='B'),
+                  ret('R', '1760', 62_964_000, '2025-05-26', ref='B')]
+        refs = [ref_doc('E', '1750', 'B', '2025-05-24', returned=16_353_900, sold=53_937_900,
+                        charge_net=37_584_000),
+                ref_doc('R', '1760', 'B', '2025-05-26', returned=62_964_000, charge_net=-62_964_000)]
+        rows = by_sid(calc.fold_returns(ledger, refs))
+        assert rows['B']['charge_amount'] == 0          # every item went back
+        assert [r['amount'] for r in rows['B']['item_returns']] == [16_353_900, 62_964_000]
+        assert rows['E']['charge_amount'] == 53_937_900
+        assert 'R' not in rows
+        out = run(list(rows.values()))
+        assert 'B' not in out['bills']                  # nothing left to owe on it
+        assert out['summary']['total_owed'] == 79_317_900 + 37_584_000 - 62_964_000
+
+    def test_return_value_beyond_the_bill_stays_customer_credit(self):
+        # Bill charge 2M (rest paid at sale), return worth 5M credited on Charge.
+        ledger = [bill('B', '1', 2 * M, '2026-01-01'), ret('R', '2', 5 * M, '2026-01-02', ref='B')]
+        rows = calc.fold_returns(ledger, [ref_doc('R', '2', 'B', '2026-01-02', returned=5 * M,
+                                                  charge_net=-5 * M)])
+        out = run(rows)
+        assert out['summary']['customer_credit'] == 3 * M
+        assert 'B' not in out['bills']
 
     def test_only_account_money_after_the_return_is_stripped_oldest_credit_first(self):
         ledger = [
@@ -549,45 +629,32 @@ class TestAccountReturns:
             funded(pay('P2', '11', 30 * M, '2026-02-15'), 20 * M),   # 20M from the account
             funded(pay('P3', '12', 40 * M, '2026-03-01'), 40 * M),
         ]
-        refs = [ref_doc('X1', '20', 'B', '2026-02-01', -15 * M),
-                ref_doc('X2', '21', 'B', '2026-02-02', -10 * M)]
-        rows = {r['doc_sid']: r for r in calc.fold_account_returns(ledger, refs)}
+        refs = [ref_doc('X1', '20', 'B', '2026-02-01', returned=15 * M, account_net=-15 * M),
+                ref_doc('X2', '21', 'B', '2026-02-02', returned=10 * M, account_net=-10 * M)]
+        rows = by_sid(calc.fold_returns(ledger, refs))
         assert 'return_credit' not in rows['P0'] and 'return_credit' not in rows['P1']
         assert rows['P2']['charge_amount'] == -10 * M
         assert [(u['doc_sid'], u['amount']) for u in rows['P2']['return_credit']['returns']] == [
             ('X1', 15 * M), ('X2', 5 * M)]
         assert rows['P3']['charge_amount'] == -35 * M
-        assert [(u['doc_sid'], u['amount']) for u in rows['P3']['return_credit']['returns']] == [('X2', 5 * M)]
 
-    def test_ref_docs_with_a_charge_leg_or_no_account_credit_are_left_alone(self):
-        ledger = [bill('B', '1', 10 * M, '2026-01-01'), ret('R', '2', 3 * M, '2026-01-02', ref='B')]
-        refs = [ref_doc('R', '2', 'B', '2026-01-02', -3 * M),                 # already a ledger return
-                ref_doc('Y', '3', 'B', '2026-01-03', -2 * M, charge_legs=1),  # credited via Charge
-                ref_doc('Z', '4', 'B', '2026-01-04', 0)]                      # even exchange
-        rows = calc.fold_account_returns(ledger, refs)
-        assert [r['doc_sid'] for r in rows] == ['B', 'R']
+    def test_docs_on_bills_outside_the_ledger_are_left_alone(self):
+        ledger = [bill('B', '1', 10 * M, '2026-01-01')]
+        rows = calc.fold_returns(ledger, [ref_doc('X', '2', 'ZZ', '2026-01-02', returned=3 * M,
+                                                  account_net=-3 * M)])
+        assert rows == ledger
 
     def test_commission_follows_only_the_kept_items(self):
         # Bill 11M: U1 6M (E1) kept, U2 5M (E2) returned to the account.
         ledger = [bill('B', '1', 11 * M, '2026-01-01'),
                   funded(pay('P', '3', 11 * M, '2026-03-15'), 11 * M)]
-        rows = calc.fold_account_returns(ledger, [ref_doc('X', '2', 'B', '2026-02-01', -5 * M)])
+        rows = calc.fold_returns(ledger, [ref_doc('X', '2', 'B', '2026-02-01', returned=5 * M,
+                                                  account_net=-5 * M)])
         out = run(rows, drafts={'P': [draft('B', 6 * M)]},
                   items=[line('B', 'U1', 6 * M, emp='E1'), line('B', 'U2', 5 * M, emp='E2')],
                   return_items=[line('X', 'U2', -5 * M, emp='E2', qty=-1)],
-                  auto={('B', 'U1'): rate(r=0.02), ('B', 'U2'): rate(r=0.02)})
-        assert out['status'] == 'success'
-        assert [(r['employee_code'], r['amount']) for r in out['release']] == [('E1', 109_091)]
-
-    def test_exchange_that_added_debt_still_removes_its_returned_items(self):
-        # U2 swapped for a new item on exchange bill E (charged separately):
-        # B's debt is unchanged, but U2 no longer releases on B.
-        ledger = [bill('B', '1', 11 * M, '2026-01-01'), bill('E', '2', 1 * M, '2026-02-01', ref='B'),
-                  pay('P', '3', 11 * M, '2026-03-15')]
-        out = run(ledger, drafts={'P': [draft('B', 11 * M)]},
-                  items=[line('B', 'U1', 6 * M, emp='E1'), line('B', 'U2', 5 * M, emp='E2')],
-                  return_items=[line('E', 'U2', -5 * M, emp='E2', qty=-1)],
                   auto={('B', 'U1'): rate(r=0.02), ('B', 'U2'): rate(r=0.02)},
-                  extra_return_refs={'E': 'B'})
+                  extra_return_refs=calc.return_refs([ref_doc('X', '2', 'B', '2026-02-01', returned=5 * M)]))
+        assert out['status'] == 'success'
         assert out['bills']['B']['remaining'] == 0
         assert [(r['employee_code'], r['amount']) for r in out['release']] == [('E1', 109_091)]

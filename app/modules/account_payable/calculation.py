@@ -12,6 +12,10 @@ The model
   applies its saved assignment rows (the drafts), in the order they were
   saved. A Retail Pro REF_SALE_SID on a payment applies first (none exist
   today; kept so the engine does not silently ignore one).
+- Since 3.3.0 returned items leave their bill before the engine runs
+  (`fold_returns`): the bill's amount is what the customer kept, and an
+  exchange's new items are a bill of their own. What reaches the engine
+  as a return is only leftover credit with no bill.
 - A **return** (receipt_type 1) is a credit on the bill named by its
   REF_SALE_SID. It reduces what is owed and NEVER releases commission. A
   return that finds its bill already paid, or that has no known bill,
@@ -87,86 +91,149 @@ def _event_key(row: Dict[str, Any]) -> Tuple[str, Tuple[int, str]]:
 
 
 # ---------------------------------------------------------------------
-# Returns credited to the customer's account (3.2.0)
+# Returns and exchanges against a bill (3.3.0)
 # ---------------------------------------------------------------------
 
-def fold_account_returns(
+def _row_from_doc(d: Dict[str, Any], charge: int, **extra: Any) -> Dict[str, Any]:
+    return {
+        'customer_sid':   _s(d.get('customer_sid')),
+        'customer_name':  d.get('customer_name'),
+        'doc_sid':        str(d['doc_sid']),
+        'doc_no':         _s(d.get('doc_no')),
+        'doc_store_code': d.get('doc_store_code'),
+        'charge_amount':  int(charge),
+        'post_date':      d.get('post_date'),
+        'ref_sale_sid':   None,
+        'receipt_type':   0,
+        'sale_total_amt': 0,
+        'notes_lostdoc':  d.get('notes_lostdoc'),
+        'post_date_str':  d.get('post_date_str'),
+        'post_month':     d.get('post_month'),
+        'account_funded': 0,
+        **extra,
+    }
+
+
+def fold_returns(
     ledger_rows: List[Dict[str, Any]], ref_docs: List[Dict[str, Any]],
 ) -> List[Dict[str, Any]]:
-    """Fold returns whose credit went to the customer's account into the
-    ledger, so a return always lowers its bill's debt (net debt).
+    """Rebuild the ledger so returned items leave their bill (user decision
+    2026-12-18): a return/exchange doc whose REF_SALE_SID is a bill
 
-    Retail Pro records such a return as a deposit (Payment on Account) and
-    later moves the money from the account to the debt in a Charge payment
-    for the full original amount. Without this, AP would show the customer
-    paying for returned items. Here:
+    1. takes its returned items' value (`returned_value`) off that bill's
+       amount — capped at the bill's charge (on a bill partly paid at sale,
+       the rest of the value is real money back to the customer). The bill
+       keeps `retail_pro_charge` and `item_returns` [{doc, value, amount}];
+    2. becomes its own bill for the items the customer took (`sold_value`)
+       that were not paid on the doc (`other_tenders`) or by real return
+       value — so an exchange is two bills: the original with only the kept
+       items, and the exchange with only the new ones. It replaces the doc's
+       own Retail Pro row (a return credit or a small net Charge);
+    3. real return value left over and not put in the account stays a
+       customer credit (a return row with no bill).
 
-    1. Each ref doc with an account credit and no Charge leg becomes a
-       return row on its bill (`receipt_type` RETURN, negative charge).
-    2. Per customer in date order, a payment funded from the account
-       (`account_funded`) first uses up the return credits waiting in the
-       account; that part is taken off its charge amount (it was already
-       counted as the return). The payment keeps `retail_pro_charge` (the
-       original) and `return_credit` = {amount, returns: [...]}.
+    Retail Pro may have put the net of an exchange in the customer's account
+    (Payment on Account) and later paid the bill from the account for its
+    full original amount. The part of that deposit that came from the debt
+    reduction is not real money; per customer in date order, a payment
+    funded from the account (`account_funded`) first uses it up and loses
+    that part (`retail_pro_charge`, `return_credit` = {amount, returns}).
+    A payment made only of it ends at charge 0 (the engine skips it).
 
-    A payment made entirely of return credit ends at charge 0 (the engine
-    skips it). Returns the new list, in ledger order; inputs are not changed.
+    Returns the new list (customer, then posting order); inputs unchanged.
     """
-    in_ledger = {str(r['doc_sid']) for r in ledger_rows}
     rows = [dict(r) for r in ledger_rows]
-    for d in ref_docs:
+    by_sid = {str(r['doc_sid']): r for r in rows}
+    bills = {sid: r for sid, r in by_sid.items() if int(r.get('charge_amount') or 0) > 0}
+    drop: Set[str] = set()
+    added: List[Dict[str, Any]] = []
+    credits: List[Dict[str, Any]] = []   # deposits that came from the debt
+
+    for d in sorted(ref_docs, key=_event_key):
         sid = str(d['doc_sid'])
-        credit = -int(d.get('account_net') or 0)
-        if credit <= 0 or int(d.get('charge_legs') or 0) > 0 or sid in in_ledger:
+        bill = bills.get(str(d.get('ref_sale_sid')))
+        if bill is None or sid == str(bill['doc_sid']):
             continue
-        rows.append({
-            'customer_sid':   _s(d.get('customer_sid')),
-            'customer_name':  d.get('customer_name'),
-            'doc_sid':        sid,
-            'doc_no':         _s(d.get('doc_no')),
-            'doc_store_code': d.get('doc_store_code'),
-            'charge_amount':  -credit,
-            'post_date':      d.get('post_date'),
-            'ref_sale_sid':   _s(d.get('ref_sale_sid')),
-            'receipt_type':   RECEIPT_TYPE_RETURN,
-            'sale_total_amt': 0,
-            'notes_lostdoc':  d.get('notes_lostdoc'),
-            'post_date_str':  d.get('post_date_str'),
-            'post_month':     d.get('post_month'),
-            'account_funded': 0,
-            'account_return': True,
-        })
-    rows.sort(key=lambda r: (str(r.get('customer_sid') or ''), _event_key(r)))
+        returned = max(0, int(d.get('returned_value') or 0))
+        sold = max(0, int(d.get('sold_value') or 0))
+        account = int(d.get('account_net') or 0)
+        paid_on_doc = int(d.get('other_tenders') or 0) + max(0, account)
+        deposit = max(0, -account)
+
+        cap = int(bill['charge_amount'])
+        reduction = min(returned, max(0, cap))
+        if reduction > 0:
+            bill.setdefault('retail_pro_charge', cap)
+            bill['charge_amount'] = cap - reduction
+            bill.setdefault('item_returns', []).append({
+                'doc_sid': sid, 'doc_no': _s(d.get('doc_no')),
+                'date': d.get('post_date_str'), 'value': returned, 'amount': reduction,
+            })
+        leftover = returned - reduction
+        new_bill = max(0, sold - paid_on_doc - leftover)
+        real_credit = max(0, leftover + paid_on_doc - sold)
+        from_debt = max(0, deposit - real_credit)
+        credit_on_charge = max(0, real_credit - deposit)
+
+        own = by_sid.get(sid)
+        if own is not None:
+            drop.add(sid)
+        if new_bill > 0:
+            row = _row_from_doc(
+                d, new_bill,
+                retail_pro_charge=int(d.get('charge_net') or 0),
+                exchange_of={'bill_sid': str(bill['doc_sid']), 'doc_no': _s(bill.get('doc_no'))},
+            )
+            if own is not None:
+                row['sale_total_amt'] = int(own.get('sale_total_amt') or 0)
+            added.append(row)
+            bills[sid] = row
+        if credit_on_charge > 0:
+            added.append(_row_from_doc(d, -credit_on_charge, receipt_type=RECEIPT_TYPE_RETURN))
+        if from_debt > 0:
+            credits.append({
+                'customer': str(d.get('customer_sid') or ''), 'key': _event_key(d), 'left': from_debt,
+                'info': {'doc_sid': sid, 'doc_no': _s(d.get('doc_no')),
+                         'date': d.get('post_date_str'), 'bill_sid': str(bill['doc_sid'])},
+            })
+
+    out = [r for r in rows if str(r['doc_sid']) not in drop] + added
+    out.sort(key=lambda r: (str(r.get('customer_sid') or ''), _event_key(r)))
 
     waiting: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
-    for r in rows:
-        cust = str(r.get('customer_sid') or '')
+    for c in sorted(credits, key=lambda c: c['key']):
+        waiting[c['customer']].append(c)
+    for r in out:
         charge = int(r.get('charge_amount') or 0)
-        if r.get('account_return'):
-            waiting[cust].append({'left': -charge, 'row': r})
-            continue
         funded = int(r.get('account_funded') or 0)
         if charge >= 0 or funded <= 0 or int(r.get('receipt_type') or 0) == RECEIPT_TYPE_RETURN:
             continue
+        key = _event_key(r)
         need = min(funded, -charge)
         used = []
-        for c in waiting[cust]:
-            if need <= 0:
+        for c in waiting[str(r.get('customer_sid') or '')]:
+            if need <= 0 or c['key'] > key:
                 break
             take = min(c['left'], need)
             if take <= 0:
                 continue
             c['left'] -= take
             need -= take
-            used.append({'doc_sid': c['row']['doc_sid'], 'doc_no': c['row']['doc_no'],
-                         'date': c['row']['post_date_str'], 'bill_sid': c['row']['ref_sale_sid'],
-                         'amount': take})
+            used.append({**c['info'], 'amount': take})
         if used:
             total = sum(u['amount'] for u in used)
             r['retail_pro_charge'] = charge
             r['charge_amount'] = charge + total
             r['return_credit'] = {'amount': total, 'returns': used}
-    return rows
+    return out
+
+
+def return_refs(ref_docs: Iterable[Dict[str, Any]]) -> Dict[str, str]:
+    """return/exchange doc_sid → bill_sid for docs with returned lines."""
+    return {
+        str(d['doc_sid']): str(d['ref_sale_sid']) for d in ref_docs
+        if int(d.get('return_lines') or 0) > 0 and d.get('ref_sale_sid')
+    }
 
 
 def return_credit_by_payment(ledger_rows: Iterable[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
@@ -384,10 +451,9 @@ def calculate(
         return_items: the same query (item_type 2) for return docs.
         auto_rates / custom_rates: as `compute_released_for_month` used.
         today: for ages.
-        extra_return_refs: return/exchange doc_sid → bill_sid for docs that
-            are not return events (e.g. an exchange that added debt) but
-            carry returned item lines — their lines are netted from the bill
-            so commission follows only the items the customer kept.
+        extra_return_refs: return/exchange doc_sid → bill_sid for every doc
+            with returned item lines (`return_refs`) — their lines are
+            netted from the bill so commission follows only kept items.
         stop_on_conflict: True (Calculate) returns only the conflicts when
             there are any. False (commission's pre-first-run fallback)
             skips what does not fit and computes the rest.
@@ -425,6 +491,9 @@ def calculate(
                 'voided':         0,
                 'remaining':      amount,
                 'sale_total_amt': int(row.get('sale_total_amt') or 0),
+                'retail_pro_original': int(row['retail_pro_charge']) if 'retail_pro_charge' in row else amount,
+                'item_returns':   list(row.get('item_returns') or []),
+                'exchange_of':    row.get('exchange_of'),
             }
         else:
             is_return = int(row.get('receipt_type') or 0) == RECEIPT_TYPE_RETURN
@@ -600,6 +669,9 @@ def calculate(
             'status':            bill_status(b['original'], max(0, b['remaining'])),
             'last_payment_date': last_pay_by_bill.get(sid),
             'sale_total_amt':    b['sale_total_amt'],
+            'retail_pro_original': b['retail_pro_original'],
+            'item_returns':      b['item_returns'],
+            'exchange_of':       b['exchange_of'],
         }
 
     # ── 5. Items, release, employees ────────────────────────────────

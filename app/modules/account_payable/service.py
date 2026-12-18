@@ -189,22 +189,12 @@ class AccountPayableService:
         if strict and not ledger:
             raise OracleLoadError('ledger: no rows returned')
         bill_sids = [str(r['doc_sid']) for r in ledger if int(r.get('charge_amount') or 0) > 0]
-        return_sids = [
-            str(r['doc_sid']) for r in ledger
-            if int(r.get('charge_amount') or 0) < 0
-            and int(r.get('receipt_type') or 0) == calc.RECEIPT_TYPE_RETURN
-        ]
-        # Exchanges against a bill that are not return events (e.g. ones that
-        # added debt): their returned lines still leave the bill's items.
-        returns_known = set(return_sids)
-        extra_return_refs = {
-            d['doc_sid']: d['ref_sale_sid']
-            for d in self.repository.get_ref_linked_docs(strict=strict)
-            if d['return_lines'] > 0 and d['doc_sid'] not in returns_known
-        }
+        # 3.3.0: returned lines of every return/exchange against a bill leave
+        # that bill's items (the fold already took their value off it).
+        extra_return_refs = calc.return_refs(self.repository.get_ref_linked_docs(strict=strict))
         bill_items = self.repository.get_bill_items(bill_sids, item_type=1, strict=strict)
         return_items = self.repository.get_bill_items(
-            return_sids + list(extra_return_refs), item_type=2, strict=strict)
+            list(extra_return_refs), item_type=2, strict=strict) if extra_return_refs else []
         posted = [r.get('post_date') for r in ledger if r.get('post_date') is not None]
         return {
             'extra_return_refs': extra_return_refs,
@@ -382,7 +372,8 @@ class AccountPayableService:
         except Exception as e:
             return {'success': False, 'error': f'employee bills failed: {e}'}
 
-        items = [it for it in self.repository.get_bill_items(sids) if it.get('employee_code') == employee_code]
+        kept = self._kept_items(sids)[0] if sids else {}
+        items = [it for lines in kept.values() for it in lines if it.get('employee_code') == employee_code]
         items_by_bill: Dict[str, List[Dict[str, Any]]] = {}
         for it in items:
             items_by_bill.setdefault(it['bill_sid'], []).append(it)
@@ -444,6 +435,11 @@ class AccountPayableService:
                 'doc_no': b['doc_no'], 'bill_sid': b['bill_sid'], 'bill_doc_no': b['doc_no'],
                 'amount': b['original'], 'tender_category': None, 'seq': -1,
                 'remaining': b['remaining'], 'status': b['status'],
+                # 3.3.0: Retail Pro's amount, the item returns taken off it,
+                # and for an exchange the bill it came from.
+                'retail_pro_amount': b.get('retail_pro_original', b['original']),
+                'item_returns': b.get('item_returns') or [],
+                'exchange_of': b.get('exchange_of'),
             })
         for a in apps:
             entries.append({
@@ -489,22 +485,26 @@ class AccountPayableService:
         except Exception as e:
             return {'success': False, 'error': f'bill detail failed: {e}'}
 
-        return_sids = sorted({a['doc_sid'] for a in apps if a['kind'] == 'return'})
-        items = self.repository.get_bill_items([bill_sid])
-        returned = self.repository.get_bill_items(return_sids, item_type=2) if return_sids else []
-        netted = calc.net_bill_items(items, returned, {s: bill_sid for s in return_sids}).get(bill_sid, [])
+        kept, returned = self._kept_items([bill_sid])
         applied_void_ids = {a['doc_sid'] for a in apps if a['kind'] == 'void'}
         today = _today()
-        items_wire = []
-        for it in netted:
-            w = self._item_to_wire(it, auto.get((bill_sid, it['upc'])), custom.get((bill_sid, it['upc'])))
-            w['returned_revenue'] = it['gross_revenue'] - it['net_revenue']
-            items_wire.append(w)
+        items_wire = [
+            self._item_to_wire(it, auto.get((bill_sid, it['upc'])), custom.get((bill_sid, it['upc'])))
+            for it in kept.get(bill_sid, [])
+        ]
+        returned_wire = [
+            self._item_to_wire(it, auto.get((bill_sid, it['upc'])), custom.get((bill_sid, it['upc'])))
+            for it in returned.get(bill_sid, [])
+        ]
+        items = kept.get(bill_sid, [])
         data = {
             **bill,
             'age_days':     calc.age_days(bill['created_date'], today),
             'applications': apps,
             'items':        items_wire,
+            # 3.3.0: lines (or parts of lines) the customer returned — already
+            # out of `items` and of the bill's amount (`item_returns`).
+            'returned_items': returned_wire,
             'employee_codes': sorted({it.get('employee_code') for it in items if it.get('employee_code')}),
             'voids': [
                 {**v, 'pending': v['void_id'] not in applied_void_ids}
@@ -514,16 +514,43 @@ class AccountPayableService:
         }
         return {'success': True, 'data': data}
 
+    def _kept_items(
+        self, bill_sids: List[str],
+    ) -> Tuple[Dict[str, List[Dict[str, Any]]], Dict[str, List[Dict[str, Any]]]]:
+        """(kept, returned) lines per bill (3.3.0). Returned item lines of
+        every return/exchange against the bill are taken out: `kept` holds
+        what the customer kept (qty / revenue_with_vat net of returns),
+        `returned` what went back."""
+        sids = [str(s) for s in bill_sids]
+        items = self.repository.get_bill_items(sids)
+        wanted = set(sids)
+        refs = {doc: bill for doc, bill in calc.return_refs(self.repository.get_ref_linked_docs()).items()
+                if bill in wanted}
+        back = self.repository.get_bill_items(list(refs), item_type=2) if refs else []
+        kept: Dict[str, List[Dict[str, Any]]] = {}
+        returned: Dict[str, List[Dict[str, Any]]] = {}
+        for sid, lines in calc.net_bill_items(items, back, refs).items():
+            for ln in lines:
+                if ln['net_qty'] > 0 or ln['net_revenue'] > 0:
+                    kept.setdefault(sid, []).append(
+                        {**ln, 'qty': ln['net_qty'], 'revenue_with_vat': ln['net_revenue']})
+                gone_qty = ln['gross_qty'] - ln['net_qty']
+                gone_rev = ln['gross_revenue'] - ln['net_revenue']
+                if gone_qty > 0 or gone_rev > 0:
+                    returned.setdefault(sid, []).append(
+                        {**ln, 'qty': gone_qty, 'revenue_with_vat': gone_rev})
+        return kept, returned
+
     def get_bill_items(self, bill_sid: str) -> Dict[str, Any]:
         """A bill's lines straight from Oracle, with read-only rates — for
         the item picker, which must work for bills posted after the last
         Calculate (not in the snapshot yet)."""
         if not str(bill_sid).isdigit():
             return {'success': False, 'error': 'bill_sid must be a numeric string'}
-        items = self.repository.get_bill_items([str(bill_sid)])
+        items = self._kept_items([str(bill_sid)])[0].get(str(bill_sid), [])
         if not items:
             return {'success': False, 'not_found': True,
-                    'error': f'Bill {bill_sid} has no sold lines in Oracle'}
+                    'error': f'Bill {bill_sid} has no kept lines in Oracle'}
         try:
             with self._tx() as cur:
                 auto = store.load_auto_rates(cur, [str(bill_sid)])
@@ -779,7 +806,7 @@ class AccountPayableService:
                 'customer_name':               p.get('customer_name'),
                 'amount':                      p['amount'],
                 # 3.2.0: set when part of the Retail Pro payment was a return
-                # credit already counted on its bill (see fold_account_returns).
+                # credit already counted on its bill (see fold_returns).
                 'retail_pro_amount':           p.get('retail_pro_amount', p['amount']),
                 'return_credit':               p.get('return_credit'),
                 'notes_lostdoc':               p.get('notes_lostdoc'),
@@ -961,8 +988,9 @@ class AccountPayableService:
         priority_sids = sorted({b for b, _a, items, _t in validated if items})
         rev_by_bill: Dict[str, Dict[str, int]] = {}
         if priority_sids:
-            for r in self.repository.get_bill_items(priority_sids):
-                rev_by_bill.setdefault(r['bill_sid'], {})[r['upc']] = int(r.get('revenue_with_vat') or 0)
+            for b_sid, lines in self._kept_items(priority_sids)[0].items():
+                for r in lines:
+                    rev_by_bill.setdefault(b_sid, {})[r['upc']] = int(r.get('revenue_with_vat') or 0)
         for b_sid, amt, items, tender in validated:
             assigned = None
             if items:
