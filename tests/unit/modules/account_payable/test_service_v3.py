@@ -307,7 +307,14 @@ class TestReconcileDraft:
         assert out['success'] is False and '30,000,000' in out['error']
         assert svc.reconcile('21', [{'bill_sid': '11', 'amount': 30 * M}])['success'] is True
 
-    def test_other_customer_needs_the_flag(self, svc, st):
+    def test_bill_posted_after_the_payment_is_refused(self, svc, st, repo):
+        # Bill 12 is 2026-11-01; payment 21 is 2026-10-05.
+        out = svc.reconcile('21', [{'bill_sid': '12', 'amount': 1 * M}], allow_other_customer=True)
+        assert out['success'] is False and 'after this payment' in out['error']
+
+    def test_other_customer_needs_the_flag(self, svc, st, repo):
+        repo.get_payment_meta.return_value = {**repo.get_payment_meta.return_value,
+                                              'payment_date': '2026-11-05'}
         out = svc.reconcile('21', [{'bill_sid': '12', 'amount': 1 * M}])
         assert out['success'] is False and 'another customer' in out['error']
         ok = svc.reconcile('21', [{'bill_sid': '12', 'amount': 1 * M}], allow_other_customer=True)
@@ -479,6 +486,15 @@ class TestPaymentsView:
         sug = data['payments'][0]['suggestion']
         assert [(s['bill_sid'], s['amount'], s['reason']) for s in sug] == [
             ('13', 5 * M, 'note'), ('11', 1 * M, 'oldest')]
+
+    def test_suggestion_never_offers_a_bill_posted_after_the_payment(self, svc, st, repo):
+        # The note names 102, but 102 was posted after the payment.
+        repo.fetch_ledger_events.return_value = [
+            _row('11', '100', 5 * M, '2026-10-01'), _row('13', '102', 5 * M, '2026-10-09'),
+        ]
+        repo.get_charge_payments.return_value = [self._meta('23', '202', 6 * M, note='HD 102')]
+        sug = svc.get_payments()['data']['payments'][0]['suggestion']
+        assert [(s['bill_sid'], s['amount'], s['reason']) for s in sug] == [('11', 5 * M, 'oldest')]
 
     def test_earlier_unmapped_payment_takes_its_share_first(self, svc, st, repo):
         # 31 pays part of bill 100; 32, a week later, names 100 and 102:
