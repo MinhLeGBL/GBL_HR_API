@@ -99,9 +99,10 @@ class AccountPayableRepository:
     # Ledger
     # ------------------------------------------------------------------
     def fetch_ledger_events(self, strict: bool = False) -> List[Dict[str, Any]]:
-        """ORACLE_ALL_CHARGE_LEDGER rows in posting order, with returns whose
-        credit went to the customer's account folded in (3.2.0 — see
-        `calculation.fold_account_returns`). SIDs are stringified (18-digit
+        """ORACLE_ALL_CHARGE_LEDGER rows, with returns and exchanges against
+        a bill folded in (3.3.0 — returned items leave their bill, an
+        exchange's new items are a bill of their own; see
+        `calculation.fold_returns`). SIDs are stringified (18-digit
         Oracle SIDs exceed float precision)."""
         from . import calculation as calc
         rows = self._query(
@@ -116,12 +117,13 @@ class AccountPayableRepository:
             out.append(row)
         if not out:
             return out
-        return calc.fold_account_returns(out, self.get_ref_linked_docs(strict=strict))
+        return calc.fold_returns(out, self.get_ref_linked_docs(strict=strict))
 
     def get_ref_linked_docs(self, strict: bool = False) -> List[Dict[str, Any]]:
         """Posted docs whose REF_SALE_SID is a charge bill (returns and
         exchanges): {doc_sid, doc_no, ..., ref_sale_sid, account_net,
-        charge_legs, return_lines}."""
+        charge_legs, return_lines, charge_net, returned_value, sold_value,
+        other_tenders}."""
         rows = self._query(
             self.queries.ORACLE_REF_LINKED_DOCS, None, what='ref-linked docs', strict=strict,
         )
@@ -130,7 +132,8 @@ class AccountPayableRepository:
             for k in ('customer_sid', 'doc_sid', 'ref_sale_sid', 'doc_no'):
                 if row.get(k) is not None:
                     row[k] = str(row[k])
-            for k in ('account_net', 'charge_legs', 'return_lines'):
+            for k in ('account_net', 'charge_legs', 'return_lines', 'charge_net',
+                      'returned_value', 'sold_value', 'other_tenders'):
                 row[k] = int(row.get(k) or 0)
             out.append(row)
         return out

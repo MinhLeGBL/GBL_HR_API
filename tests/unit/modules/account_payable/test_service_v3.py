@@ -17,6 +17,15 @@ M = 1_000_000
 TODAY = date(2026, 12, 17)
 
 
+def _ref(sid, no, ref, d, *, returned=0, sold=0, account_net=0, charge_net=0, other=0):
+    return {'doc_sid': sid, 'doc_no': no, 'doc_store_code': 'RWD', 'customer_sid': 'C1',
+            'customer_name': 'Alice', 'post_date': None, 'post_date_str': d, 'post_month': d[:7],
+            'ref_sale_sid': ref, 'notes_lostdoc': None, 'account_net': account_net,
+            'charge_legs': 1 if charge_net else 0, 'charge_net': charge_net,
+            'return_lines': 1 if returned else 0, 'returned_value': returned,
+            'sold_value': sold, 'other_tenders': other}
+
+
 def _row(sid, no, charge, d, cust='C1', receipt_type=0, ref=None, name='Alice'):
     return {'doc_sid': sid, 'doc_no': no, 'doc_store_code': 'RWD', 'customer_sid': cust,
             'customer_name': name, 'charge_amount': charge, 'post_date_str': d,
@@ -177,8 +186,11 @@ class TestCalculate:
         st['insert_run'].assert_not_called()
 
     def test_loads_are_strict(self, svc, st, repo):
+        repo.get_ref_linked_docs.return_value = [
+            {'doc_sid': '31', 'ref_sale_sid': '11', 'return_lines': 1}]
         svc.calculate('boss@x')
         assert repo.fetch_ledger_events.call_args.kwargs == {'strict': True}
+        assert repo.get_ref_linked_docs.call_args.kwargs == {'strict': True}
         calls = repo.get_bill_items.call_args_list
         assert [(c.kwargs['item_type'], c.kwargs['strict']) for c in calls] == [(1, True), (2, True)]
 
@@ -279,16 +291,13 @@ class TestReconcileDraft:
         assert out['success'] is False and 'cash/card' in out['error']
 
     def test_payment_carrying_a_return_credit_assigns_only_its_real_money(self, svc, st, repo):
-        """3.2.0: Retail Pro payment 50M, of which 20M was a return credit
-        already counted on its bill — only 30M can be assigned."""
+        """Retail Pro payment 50M from the account, 20M of which was a return
+        credit already taken off its bill — only 30M can be assigned."""
         from app.modules.account_payable import calculation as calc
-        rows = calc.fold_account_returns(
+        rows = calc.fold_returns(
             [_row('11', '100', 50 * M, '2026-10-01'),
              {**_row('21', '200', -50 * M, '2026-10-05'), 'account_funded': 50 * M}],
-            [{'doc_sid': '31', 'doc_no': '300', 'doc_store_code': 'RWD', 'customer_sid': 'C1',
-              'customer_name': 'Alice', 'post_date': None, 'post_date_str': '2026-10-02',
-              'post_month': '2026-10', 'ref_sale_sid': '11', 'notes_lostdoc': None,
-              'account_net': -20 * M, 'charge_legs': 0, 'return_lines': 1}])
+            [_ref('31', '300', '11', '2026-10-02', returned=20 * M, account_net=-20 * M)])
         repo.fetch_ledger_events.return_value = rows
         repo.get_tender_breakdowns.return_value = {'21': [
             {'tender_name': 'Charge', 'amount': -50 * M},
@@ -583,20 +592,18 @@ class TestPaymentsView:
                                                   'voided_at': '2026-12-01', 'voided_by': 'u'}]}
         assert [b['bill_sid'] for b in svc.get_payments()['data']['bills']] == ['12']
 
-    def test_payment_view_shows_real_money_and_drops_all_credit_payments(self, svc, st, repo):
+    def test_exchange_is_two_bills_and_the_payment_its_real_money(self, svc, st, repo):
+        """Le Thao An: #1144 keeps 449,168,050 of items, exchange #1175 is a
+        61,771,500 bill, #1306 is worth 510,939,550 and the note suggests…"""
         from app.modules.account_payable import calculation as calc
-        ref = lambda sid, no, d, amt: {
-            'doc_sid': sid, 'doc_no': no, 'doc_store_code': 'RWD', 'customer_sid': 'C1',
-            'customer_name': 'Alice', 'post_date': None, 'post_date_str': d, 'post_month': d[:7],
-            'ref_sale_sid': '11', 'notes_lostdoc': None, 'account_net': -amt,
-            'charge_legs': 0, 'return_lines': 1}
-        repo.fetch_ledger_events.return_value = calc.fold_account_returns(
+        repo.fetch_ledger_events.return_value = calc.fold_returns(
             [_row('11', '1144', 590_403_200, '2024-11-18'),
              {**_row('21', '1306', -590_403_200, '2024-12-26'), 'account_funded': 590_403_200},
              _row('12', '678', 60 * M, '2024-06-01'),
              {**_row('22', '700', -60 * M, '2024-06-19'), 'account_funded': 60 * M}],
-            [ref('31', '1175', '2024-11-25', 79_463_650),
-             {**ref('32', '697', '2024-06-18', 60 * M), 'ref_sale_sid': '12'}])
+            [_ref('31', '1175', '11', '2024-11-25', returned=141_235_150, sold=61_771_500,
+                  account_net=-79_463_650),
+             _ref('32', '697', '12', '2024-06-18', returned=60 * M, account_net=-60 * M)])
         repo.get_charge_payments.return_value = [
             self._meta('21', '1306', 590_403_200, d='2024-12-26'),
             self._meta('22', '700', 60 * M, d='2024-06-19')]
@@ -611,9 +618,10 @@ class TestPaymentsView:
         assert p['return_credit']['returns'][0] == {
             'doc_sid': '31', 'doc_no': '1175', 'date': '2024-11-25', 'bill_sid': '11',
             'amount': 79_463_650, 'bill_doc_no': '1144'}
-        # The bill already shows the return: 590.4M − 79.46M.
-        assert next(b for b in data['bills'] if b['bill_sid'] == '11')['preview_remaining'] == 510_939_550
-        assert [(s['bill_sid'], s['amount']) for s in p['suggestion']] == [('11', 510_939_550)]
+        assert [(b['doc_no'], b['original']) for b in data['bills']] == [
+            ('1144', 449_168_050), ('1175', 61_771_500)]
+        assert [(s['bill_sid'], s['amount']) for s in p['suggestion']] == [
+            ('11', 449_168_050), ('31', 61_771_500)]
 
     def test_bad_state(self, svc, st):
         assert svc.get_payments(state='nope')['success'] is False
@@ -665,6 +673,40 @@ class TestBillItems:
 
     def test_no_lines_is_not_found(self, svc, st):
         assert svc.get_bill_items('11').get('not_found') is True
+
+    def _exchange(self, repo):
+        from app.modules.account_payable import calculation as calc
+        refs = [_ref('31', '1175', '11', '2024-11-25', returned=5 * M, sold=2 * M,
+                     account_net=-3 * M)]
+        repo.get_ref_linked_docs.return_value = refs
+        repo.fetch_ledger_events.return_value = calc.fold_returns(
+            [_row('11', '1144', 11 * M, '2024-11-18')], refs)
+        repo.get_bill_items.side_effect = lambda sids, item_type=1, strict=False: [
+            r for r in ([
+                {'bill_sid': '11', 'upc': 'U1', 'revenue_with_vat': 6 * M, 'qty': 1, 'employee_code': 'E1'},
+                {'bill_sid': '11', 'upc': 'U2', 'revenue_with_vat': 5 * M, 'qty': 1, 'employee_code': 'E2'},
+                {'bill_sid': '31', 'upc': 'U3', 'revenue_with_vat': 2 * M, 'qty': 1, 'employee_code': 'E1'},
+            ] if item_type == 1 else [
+                {'bill_sid': '31', 'upc': 'U2', 'revenue_with_vat': -5 * M, 'qty': -1, 'employee_code': 'E2'},
+            ]) if r['bill_sid'] in sids]
+
+    def test_picker_lists_only_kept_items(self, svc, st, repo):
+        self._exchange(repo)
+        assert [i['upc'] for i in svc.get_bill_items('11')['data']] == ['U1']
+
+    def test_bill_detail_drops_returned_items_and_shows_the_return(self, svc, st, repo):
+        self._exchange(repo)
+        d = svc.get_bill_detail('11')['data']
+        assert (d['original'], d['retail_pro_original']) == (6 * M, 11 * M)
+        assert [i['upc'] for i in d['items']] == ['U1']
+        assert [(i['upc'], i['revenue']) for i in d['returned_items']] == [('U2', 5 * M)]
+        assert d['item_returns'][0]['doc_no'] == '1175'
+        e = svc.get_bill_detail('31')['data']
+        assert (e['original'], e['exchange_of']) == (2 * M, {'bill_sid': '11', 'doc_no': '1144'})
+        assert [i['upc'] for i in e['items']] == ['U3']
+        stmt = svc.get_customer_statement('C1')['data']['entries']
+        assert [(x['doc_no'], x['amount'], x['retail_pro_amount']) for x in stmt] == [
+            ('1144', 6 * M, 11 * M), ('1175', 2 * M, 0)]
 
 
 # ---------------------------------------------------------------------

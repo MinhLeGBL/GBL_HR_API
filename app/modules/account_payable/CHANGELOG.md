@@ -3,6 +3,56 @@
 All notable changes to this module. Versioning per
 [CLAUDE.md → Branch & Version Conventions](../../../CLAUDE.md).
 
+## [3.3.0] — 2026-12-18
+
+### Changed — returned items leave their bill; an exchange is a bill of its own
+
+3.2.0 netted a return credited to the account as a credit line on the bill,
+so #1144 still read 590,403,200 and listed the returned items. User decision
+(2026-12-18, after checking with accounting): when items of a bill come back,
+**the bill itself loses them**, and the new items of an exchange are a
+**separate outstanding bill**. Le Thao An: #1144 → 449,168,050 (7 kept
+items); exchange #1175 → its own bill of 61,771,500 (the 2 new items);
+#1306 is worth 510,939,550 and is assigned across both.
+
+- `ORACLE_REF_LINKED_DOCS` gains `charge_net`, `returned_value`, `sold_value`
+  (Σ ROUND(qty × price) of item_type 2 / 1, the item reads' basis) and
+  `other_tenders` (money paid on the doc other than Charge / account).
+- `calculation.fold_returns` replaces `fold_account_returns`. Per return or
+  exchange against a bill, in date order:
+  1. the bill's amount drops by the returned items' value, capped at its
+     charge (a bill mostly paid at sale: the rest is real money back). The
+     bill keeps `retail_pro_charge` and `item_returns` [{doc, value, amount}];
+  2. the doc becomes a bill of `sold − paid on doc − real return value left`
+     (`exchange_of` = its source bill), replacing its own Retail Pro row
+     (a Charge credit, or an exchange's small net Charge);
+  3. real return value not used and not deposited stays customer credit;
+  4. the part of an account deposit that came from the debt is taken off the
+     next account-funded payments (as 3.2.0), FIFO.
+  A bill whose items all came back ends at 0 and leaves the ledger.
+- Every item read uses kept lines only (`service._kept_items`): bill detail
+  (`items` = kept, new `returned_items`), the item picker, employee bills
+  and the per-item assignment check. Bill detail and statement bill entries
+  carry `retail_pro_original` / `retail_pro_amount`, `item_returns`,
+  `exchange_of`.
+- Engine: returned lines of every ref-linked doc are netted
+  (`calculation.return_refs`), so commission follows kept items only.
+
+**Schema:** `payable_snap_bills` gains `retail_pro_original`, `item_returns`,
+`exchange_of` (`ADD COLUMN IF NOT EXISTS`, in `init_database`). Run the
+module's `init_database()` after deploy, then **Calculate** (the stored run
+predates this model).
+
+Production dry run (read-only, 2026-12-18, the 32 live drafts): 0 conflicts;
+16 bills changed — #1144 449,168,050 + #1175 61,771,500; Le Thi Van #391/#396,
+#678, #1359, #1419/#1430, #1750, #2561, #3545; Bui Lan #3015, #3028/#3063,
+#3067; Nguyen Thi Linh Chi #1779; fully returned #1729, #3573, #4352, #2167
+leave the list. #1306 590,403,200 → 510,939,550; #700, #1363 → 0.
+
+Tests: `TestFoldReturns` (13, replacing 3.2.0's `TestAccountReturns`), service
+(exchange view + suggestion across both bills, bill detail / picker / statement
+kept-vs-returned), init DDL count 27.
+
 ## [3.2.0] — 2026-12-18
 
 ### Changed — a return always lowers its bill's debt, even when Retail Pro credits the customer's account
