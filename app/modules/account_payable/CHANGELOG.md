@@ -3,6 +3,54 @@
 All notable changes to this module. Versioning per
 [CLAUDE.md → Branch & Version Conventions](../../../CLAUDE.md).
 
+## [3.2.0] — 2026-12-18
+
+### Changed — a return always lowers its bill's debt, even when Retail Pro credits the customer's account
+
+Some returns and exchanges against a charge bill put their credit in the
+customer's account (**Payment on Account**) instead of taking it off the
+debt. Retail Pro later pays the debt from the account for the full original
+amount, so AP showed the customer paying for the items she returned — e.g.
+Le Thao An: bill #1144 590,403,200; exchange #1175 (25/11/2024) returned 3
+items and put 79,463,650 in her account; she transferred 510,939,550 (#1288);
+#1306 then paid 590,403,200 from the account.
+
+User decisions (2026-12-18): show the **net** debt — the return lowers the
+bill on its date, with no "credit to the account" line — whatever later
+happens to the credit; account money that is not a return credit works as
+before; commission is released only on items the customer kept.
+
+- New `ORACLE_REF_LINKED_DOCS`: posted docs whose `REF_SALE_SID` is a charge
+  bill, with their Payment on Account net, Charge legs and returned lines.
+- `ORACLE_ALL_CHARGE_LEDGER` gains `account_funded` (the positive Payment on
+  Account leg of each doc).
+- `calculation.fold_account_returns` (run in `repository.fetch_ledger_events`,
+  so the engine, overview, statement, Assign and commission all see it):
+  1. a ref doc with an account credit and no Charge leg becomes a **return**
+     row on its bill (net debt, releases nothing);
+  2. per customer in date order, a payment funded from the account first uses
+     up the return credits waiting there — that part comes off its amount
+     (it was already counted as the return). Oldest credit first.
+- `GET /payments`: such a payment shows its real money as `amount` (and caps
+  cash/card to it), plus `retail_pro_amount` and `return_credit` {amount,
+  returns: [{doc_no, date, bill_doc_no, amount, ...}]}. A payment made only of
+  return credit has nothing to assign and leaves the list. Draft save checks
+  against the real money.
+- Commission: returned item lines of **every** ref-linked doc are netted from
+  the bill's items (`calculate(extra_return_refs=...)` covers exchanges that
+  added debt and are not return events), so release follows kept items only.
+
+Production (read-only, 2026-12-18): 5 account returns folded (#1175 → #1144,
+#697 → #678, #1362 → #1359, #3875 → #3573, #3614 → #3067); #1306 590,403,200
+→ 510,939,550 assignable; #700 and #1363 (pure return credit) leave Assign;
+#1144 with #1306 mapped → returned 79,463,650 + paid 510,939,550 = 0 owed, items
+net to the 7 kept (449,168,050). None of the 32 live drafts is on an affected
+payment. No schema change.
+
+Tests: `test_calculation.py::TestAccountReturns` (+8), `test_service_v3.py`
+(+2: Assign view; draft save capped at the real money),
+`test_repository_and_store.py` (ledger row gains `account_funded`).
+
 ## [3.1.0] — 2026-12-18
 
 ### Added — draft preview in the Assign tab

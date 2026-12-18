@@ -86,6 +86,103 @@ def _event_key(row: Dict[str, Any]) -> Tuple[str, Tuple[int, str]]:
     return (posted_s, _doc_no_key(row.get('doc_no')))
 
 
+# ---------------------------------------------------------------------
+# Returns credited to the customer's account (3.2.0)
+# ---------------------------------------------------------------------
+
+def fold_account_returns(
+    ledger_rows: List[Dict[str, Any]], ref_docs: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    """Fold returns whose credit went to the customer's account into the
+    ledger, so a return always lowers its bill's debt (net debt).
+
+    Retail Pro records such a return as a deposit (Payment on Account) and
+    later moves the money from the account to the debt in a Charge payment
+    for the full original amount. Without this, AP would show the customer
+    paying for returned items. Here:
+
+    1. Each ref doc with an account credit and no Charge leg becomes a
+       return row on its bill (`receipt_type` RETURN, negative charge).
+    2. Per customer in date order, a payment funded from the account
+       (`account_funded`) first uses up the return credits waiting in the
+       account; that part is taken off its charge amount (it was already
+       counted as the return). The payment keeps `retail_pro_charge` (the
+       original) and `return_credit` = {amount, returns: [...]}.
+
+    A payment made entirely of return credit ends at charge 0 (the engine
+    skips it). Returns the new list, in ledger order; inputs are not changed.
+    """
+    in_ledger = {str(r['doc_sid']) for r in ledger_rows}
+    rows = [dict(r) for r in ledger_rows]
+    for d in ref_docs:
+        sid = str(d['doc_sid'])
+        credit = -int(d.get('account_net') or 0)
+        if credit <= 0 or int(d.get('charge_legs') or 0) > 0 or sid in in_ledger:
+            continue
+        rows.append({
+            'customer_sid':   _s(d.get('customer_sid')),
+            'customer_name':  d.get('customer_name'),
+            'doc_sid':        sid,
+            'doc_no':         _s(d.get('doc_no')),
+            'doc_store_code': d.get('doc_store_code'),
+            'charge_amount':  -credit,
+            'post_date':      d.get('post_date'),
+            'ref_sale_sid':   _s(d.get('ref_sale_sid')),
+            'receipt_type':   RECEIPT_TYPE_RETURN,
+            'sale_total_amt': 0,
+            'notes_lostdoc':  d.get('notes_lostdoc'),
+            'post_date_str':  d.get('post_date_str'),
+            'post_month':     d.get('post_month'),
+            'account_funded': 0,
+            'account_return': True,
+        })
+    rows.sort(key=lambda r: (str(r.get('customer_sid') or ''), _event_key(r)))
+
+    waiting: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+    for r in rows:
+        cust = str(r.get('customer_sid') or '')
+        charge = int(r.get('charge_amount') or 0)
+        if r.get('account_return'):
+            waiting[cust].append({'left': -charge, 'row': r})
+            continue
+        funded = int(r.get('account_funded') or 0)
+        if charge >= 0 or funded <= 0 or int(r.get('receipt_type') or 0) == RECEIPT_TYPE_RETURN:
+            continue
+        need = min(funded, -charge)
+        used = []
+        for c in waiting[cust]:
+            if need <= 0:
+                break
+            take = min(c['left'], need)
+            if take <= 0:
+                continue
+            c['left'] -= take
+            need -= take
+            used.append({'doc_sid': c['row']['doc_sid'], 'doc_no': c['row']['doc_no'],
+                         'date': c['row']['post_date_str'], 'bill_sid': c['row']['ref_sale_sid'],
+                         'amount': take})
+        if used:
+            total = sum(u['amount'] for u in used)
+            r['retail_pro_charge'] = charge
+            r['charge_amount'] = charge + total
+            r['return_credit'] = {'amount': total, 'returns': used}
+    return rows
+
+
+def return_credit_by_payment(ledger_rows: Iterable[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    """{payment doc_sid: {retail_pro_amount, amount, return_credit}} for
+    payments that carried a return credit (folded ledger rows)."""
+    out: Dict[str, Dict[str, Any]] = {}
+    for r in ledger_rows:
+        if r.get('return_credit'):
+            out[str(r['doc_sid'])] = {
+                'retail_pro_amount': -int(r['retail_pro_charge']),
+                'amount':            -int(r['charge_amount']),
+                'return_credit':     r['return_credit'],
+            }
+    return out
+
+
 def age_days(created_iso: Optional[str], today: date) -> int:
     if not created_iso:
         return 0
@@ -272,6 +369,7 @@ def calculate(
     custom_rates: Dict[Tuple[str, str], float],
     today: date,
     stop_on_conflict: bool = True,
+    extra_return_refs: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
     """Run the full Account Payable calculation.
 
@@ -286,6 +384,10 @@ def calculate(
         return_items: the same query (item_type 2) for return docs.
         auto_rates / custom_rates: as `compute_released_for_month` used.
         today: for ages.
+        extra_return_refs: return/exchange doc_sid → bill_sid for docs that
+            are not return events (e.g. an exchange that added debt) but
+            carry returned item lines — their lines are netted from the bill
+            so commission follows only the items the customer kept.
         stop_on_conflict: True (Calculate) returns only the conflicts when
             there are any. False (commission's pre-first-run fallback)
             skips what does not fit and computes the rest.
@@ -502,9 +604,13 @@ def calculate(
 
     # ── 5. Items, release, employees ────────────────────────────────
     return_to_bill = {
+        str(doc): str(ref) for doc, ref in (extra_return_refs or {}).items()
+        if str(ref) in bills
+    }
+    return_to_bill.update({
         ev['doc_sid']: ev['ref'] for ev in events
         if ev['kind'] == 'return' and ev['ref'] in bills
-    }
+    })
     items_by_bill = net_bill_items(bill_items, return_items, return_to_bill)
 
     release: Dict[Tuple[str, str, str], float] = defaultdict(float)
