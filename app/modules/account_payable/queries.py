@@ -185,7 +185,13 @@ class AccountPayableQueries:
             d.sale_total_amt                         AS sale_total_amt,
             d.notes_lostdoc                          AS notes_lostdoc,
             TO_CHAR(d.invc_post_date, 'YYYY-MM-DD')  AS post_date_str,
-            TO_CHAR(d.invc_post_date, 'YYYY-MM')     AS post_month
+            TO_CHAR(d.invc_post_date, 'YYYY-MM')     AS post_month,
+            -- 3.2.0: how much of a payment came out of the customer's
+            -- account (Payment on Account, positive leg) — part of it may be
+            -- a return credit already counted on its bill.
+            (SELECT NVL(SUM(p.amount), 0) FROM rps.tender p
+              WHERE p.doc_sid = d.sid AND p.tender_name = 'Payment on Account'
+                AND p.amount > 0)                    AS account_funded
         FROM rps.document d
         JOIN rps.tender t ON t.doc_sid = d.sid
                           AND t.tender_name = 'Charge'
@@ -195,6 +201,61 @@ class AccountPayableQueries:
         GROUP BY d.bt_cuid, TRIM(c.first_name), d.sid, d.doc_no,
                  d.store_code, d.invc_post_date, d.ref_sale_sid,
                  d.receipt_type, d.sale_total_amt, d.notes_lostdoc
+        ORDER BY d.bt_cuid, d.invc_post_date, d.doc_no
+    """
+
+    # ────────────────────────────────────────────────────────────────────
+    # Oracle — documents that point (REF_SALE_SID) at a charge bill (3.2.0).
+    # ────────────────────────────────────────────────────────────────────
+    # Returns and exchanges against a charge bill. Two uses:
+    # - `account_net` < 0 with no Charge leg: the return credit went to the
+    #   customer's account (Payment on Account) instead of the debt. AP
+    #   counts it as a return on the bill (net debt) and strips it from the
+    #   later account-funded payment that carries it to the debt.
+    # - `return_lines` > 0: its item_type 2 lines are items the customer
+    #   gave back — netted from the bill so commission follows kept items.
+    # Same customer scope as the ledger.
+    ORACLE_REF_LINKED_DOCS = """
+        WITH active_customers AS (
+            SELECT DISTINCT d.bt_cuid AS customer_sid
+            FROM rps.document d
+            JOIN rps.tender t ON t.doc_sid = d.sid
+                              AND t.tender_name = 'Charge'
+                              AND t.amount > 0
+            WHERE d.status = 4
+              AND d.invc_post_date >= ADD_MONTHS(SYSDATE, -24)
+        ),
+        charge_bills AS (
+            SELECT DISTINCT t.doc_sid
+            FROM rps.tender t
+            JOIN rps.document b ON b.sid = t.doc_sid
+            WHERE t.tender_name = 'Charge' AND t.amount > 0 AND b.status = 4
+        )
+        SELECT
+            d.sid                                    AS doc_sid,
+            d.doc_no                                 AS doc_no,
+            d.store_code                             AS doc_store_code,
+            d.bt_cuid                                AS customer_sid,
+            TRIM(c.first_name)                       AS customer_name,
+            d.invc_post_date                         AS post_date,
+            TO_CHAR(d.invc_post_date, 'YYYY-MM-DD')  AS post_date_str,
+            TO_CHAR(d.invc_post_date, 'YYYY-MM')     AS post_month,
+            d.ref_sale_sid                           AS ref_sale_sid,
+            d.notes_lostdoc                          AS notes_lostdoc,
+            (SELECT NVL(SUM(t.amount), 0) FROM rps.tender t
+              WHERE t.doc_sid = d.sid AND t.tender_name = 'Payment on Account')
+                                                     AS account_net,
+            (SELECT COUNT(*) FROM rps.tender t
+              WHERE t.doc_sid = d.sid AND t.tender_name = 'Charge')
+                                                     AS charge_legs,
+            (SELECT COUNT(*) FROM rps.document_item di
+              WHERE di.doc_sid = d.sid AND di.item_type = 2)
+                                                     AS return_lines
+        FROM rps.document d
+        JOIN active_customers ac ON ac.customer_sid = d.bt_cuid
+        LEFT JOIN rps.customer c ON c.sid = d.bt_cuid
+        WHERE d.status = 4
+          AND d.ref_sale_sid IN (SELECT doc_sid FROM charge_bills)
         ORDER BY d.bt_cuid, d.invc_post_date, d.doc_no
     """
 

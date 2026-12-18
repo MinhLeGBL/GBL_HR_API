@@ -194,10 +194,20 @@ class AccountPayableService:
             if int(r.get('charge_amount') or 0) < 0
             and int(r.get('receipt_type') or 0) == calc.RECEIPT_TYPE_RETURN
         ]
+        # Exchanges against a bill that are not return events (e.g. ones that
+        # added debt): their returned lines still leave the bill's items.
+        returns_known = set(return_sids)
+        extra_return_refs = {
+            d['doc_sid']: d['ref_sale_sid']
+            for d in self.repository.get_ref_linked_docs(strict=strict)
+            if d['return_lines'] > 0 and d['doc_sid'] not in returns_known
+        }
         bill_items = self.repository.get_bill_items(bill_sids, item_type=1, strict=strict)
-        return_items = self.repository.get_bill_items(return_sids, item_type=2, strict=strict)
+        return_items = self.repository.get_bill_items(
+            return_sids + list(extra_return_refs), item_type=2, strict=strict)
         posted = [r.get('post_date') for r in ledger if r.get('post_date') is not None]
         return {
+            'extra_return_refs': extra_return_refs,
             'ledger_rows':  ledger,
             'drafts':       store.load_drafts(cur),
             'voids':        store.load_voids(cur),
@@ -620,6 +630,22 @@ class AccountPayableService:
         ledger_bills = {
             str(r['doc_sid']): r for r in ledger if int(r.get('charge_amount') or 0) > 0
         }
+        # 3.2.0: a payment that moved a return credit from the account to the
+        # debt is assignable only for its real money; one made entirely of
+        # return credit has nothing to assign (the return already lowered
+        # the bill) and leaves the list.
+        carried = calc.return_credit_by_payment(ledger)
+        for c in carried.values():
+            for r in c['return_credit']['returns']:
+                r['bill_doc_no'] = (ledger_bills.get(r['bill_sid']) or {}).get('doc_no')
+        meta = [
+            {**p, 'amount': carried[p['payment_doc_sid']]['amount'],
+             'retail_pro_amount': carried[p['payment_doc_sid']]['retail_pro_amount'],
+             'return_credit': carried[p['payment_doc_sid']]['return_credit']}
+            if p['payment_doc_sid'] in carried else p
+            for p in meta
+        ]
+        meta = [p for p in meta if p['amount'] > 0]
         with self._tx() as cur:
             info = self._calc_info(cur, with_ledger_count=False)
             drafts = store.load_drafts(cur)
@@ -711,6 +737,10 @@ class AccountPayableService:
         for p in meta:
             sid = p['payment_doc_sid']
             legs, cash_amt, gift_amt = self._summarize_tender_breakdown(tender_legs.get(sid, []))
+            if p.get('return_credit'):
+                # The return credit came out of the account leg (counted as
+                # cash/card); it is not money the payment can assign.
+                cash_amt = max(0, cash_amt - int(p['return_credit']['amount']))
             my_drafts = drafts.get(sid, [])
             remake = remakes.get(sid)
             if remake:
@@ -748,6 +778,10 @@ class AccountPayableService:
                 'customer_sid':                p.get('customer_sid'),
                 'customer_name':               p.get('customer_name'),
                 'amount':                      p['amount'],
+                # 3.2.0: set when part of the Retail Pro payment was a return
+                # credit already counted on its bill (see fold_account_returns).
+                'retail_pro_amount':           p.get('retail_pro_amount', p['amount']),
+                'return_credit':               p.get('return_credit'),
                 'notes_lostdoc':               p.get('notes_lostdoc'),
                 'ref_sale_sid':                p.get('ref_sale_sid'),
                 'assign_state':                assign_state,
@@ -873,6 +907,18 @@ class AccountPayableService:
         if not payment:
             return {'success': False, 'not_found': True,
                     'error': f'Payment {payment_doc_sid} not found or not a Charge receipt'}
+        ledger: Optional[List[Dict[str, Any]]] = None
+        carried: Dict[str, Any] = {}
+        if validated:
+            try:
+                ledger = self.repository.fetch_ledger_events(strict=True)
+            except OracleLoadError as e:
+                return {'success': False, 'error': f'Could not check the bills against Oracle ({e})'}
+            # 3.2.0: only the payment's real money is assignable — a return
+            # credit it carried was already counted on its bill.
+            carried = calc.return_credit_by_payment(ledger).get(str(payment_doc_sid)) or {}
+            if carried:
+                payment = {**payment, 'amount': carried['amount']}
         total = sum(amt for _, amt, _, _ in validated)
         if total > payment['amount']:
             return {'success': False, 'error': (
@@ -882,6 +928,8 @@ class AccountPayableService:
             legs = self.repository.get_tender_breakdowns([str(payment_doc_sid)]).get(str(payment_doc_sid), [])
             if legs:
                 _l, cash_cap, gift_cap = self._summarize_tender_breakdown(legs)
+                if carried:
+                    cash_cap = max(0, cash_cap - int(carried['return_credit']['amount']))
                 cash_total = sum(a for _, a, _, t in validated if t == calc.CASH_CARD)
                 gift_total = sum(a for _, a, _, t in validated if t == calc.GIFT_CERTIFICATE)
                 if cash_total > cash_cap:
@@ -893,10 +941,7 @@ class AccountPayableService:
                         f'gift-certificate allocations sum ({gift_total:,}) must not exceed '
                         f"the payment's gift-certificate amount ({gift_cap:,})")}
 
-            try:
-                ledger = self.repository.fetch_ledger_events(strict=True)
-            except OracleLoadError as e:
-                return {'success': False, 'error': f'Could not check the bills against Oracle ({e})'}
+            assert ledger is not None
             ledger_bills = {
                 str(r['doc_sid']): r for r in ledger if int(r.get('charge_amount') or 0) > 0
             }
