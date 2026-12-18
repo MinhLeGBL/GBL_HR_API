@@ -22,11 +22,16 @@ The frontend hides bills other drafts fully clear and shows the after-drafts
 amount on partly cleared ones; for the selected payment it adds back the
 payment's own `preview_applied`, so its own draft never hides its bills.
 
+The bill list follows the preview too: a bill is listed while it still
+owes something after the drafts, or while a draft names it (it used to
+drop any bill the last run found paid, even if its draft was later
+removed).
+
 Suggestions now use the same preview (`preview_remaining` + the payment's
 own applied amount) instead of "last run remaining minus changed drafts",
 so they respect date order, returns and voids.
 
-Tests: `test_service_v3.py` (+3: remaining after other drafts with the
+Tests: `test_service_v3.py` (+4: the bill list follows the preview; remaining after other drafts with the
 suggestion following it and nothing written; date order and partial fit;
 voids counted, remakes skipped). Additive response fields — no breaking
 change, no schema change.

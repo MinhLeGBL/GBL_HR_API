@@ -664,13 +664,13 @@ class AccountPayableService:
             k = (str(a['doc_sid']), str(a['bill_sid']), a['tender_category'])
             preview_applied[k] = preview_applied.get(k, 0) + int(a['amount'])
 
-        # Bills that can be assigned: open in the last run, new since it,
-        # or already named by a draft.
+        # Bills that can be assigned: anything still owing in the preview,
+        # or named by a draft (so a draft's bill never vanishes from view).
         drafted_bills = {r['bill_sid'] for rows in drafts.values() for r in rows}
         bills_out: List[Dict[str, Any]] = []
         for sid, r in ledger_bills.items():
             snap = snap_by_bill.get(sid)
-            if snap is not None and snap['remaining'] <= 0 and sid not in drafted_bills:
+            if preview_remaining.get(sid, 0) <= 0 and sid not in drafted_bills:
                 continue
             bills_out.append({
                 'bill_sid':      sid,
@@ -693,7 +693,7 @@ class AccountPayableService:
 
         bills_by_customer: Dict[str, List[Dict[str, Any]]] = {}
         for b in bills_out:
-            if b['open'] and b['customer_sid']:
+            if b['customer_sid']:
                 bills_by_customer.setdefault(b['customer_sid'], []).append(b)
         # Store codes that may appear in cashier notes next to a bill number.
         store_codes = {b['store_code'] for b in bills_out if b.get('store_code')} | {

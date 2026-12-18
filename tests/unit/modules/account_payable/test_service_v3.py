@@ -538,6 +538,31 @@ class TestPaymentsView:
                                                   'voided_at': '2026-12-01', 'voided_by': 'u'}]}
         assert svc.get_payments()['data']['bills'][0]['preview_remaining'] == 7 * M
 
+    def test_bill_list_follows_the_preview(self, svc, st, repo):
+        # 100 is cleared by a draft → still listed (the draft names it);
+        # 101 was "paid" in the last run but its draft is gone → owing again, listed.
+        repo.fetch_ledger_events.return_value = [
+            _row('11', '100', 5 * M, '2026-10-01'), _row('12', '101', 5 * M, '2026-10-02'),
+            _row('21', '200', -5 * M, '2026-10-05'),
+        ]
+        repo.get_charge_payments.return_value = [self._meta('21', '200', 5 * M, d='2026-10-05')]
+        st['load_drafts'].return_value = self._drafts(**{'21': [('11', 5 * M)]})
+        st['latest_run'].return_value = _run()
+        st['snap_bills'].return_value = [{'bill_sid': '12', 'doc_no': '101', 'remaining': 0}]
+        bills = {b['bill_sid']: b for b in svc.get_payments()['data']['bills']}
+        assert bills['11']['preview_remaining'] == 0          # still listed: 21's draft names it
+        assert bills['12']['preview_remaining'] == 5 * M
+        st['load_drafts'].return_value = {}
+        st['payments_changed_since'].return_value = set()
+        # Nothing left and no draft naming it (voided in full) → not listed.
+        repo.fetch_ledger_events.return_value = [
+            _row('11', '100', 5 * M, '2026-10-01'), _row('12', '101', 5 * M, '2026-10-02')]
+        repo.get_charge_payments.return_value = []
+        st['snap_bills'].return_value = []
+        st['load_voids'].return_value = {'11': [{'void_id': 1, 'amount': 5 * M, 'reason': None,
+                                                  'voided_at': '2026-12-01', 'voided_by': 'u'}]}
+        assert [b['bill_sid'] for b in svc.get_payments()['data']['bills']] == ['12']
+
     def test_bad_state(self, svc, st):
         assert svc.get_payments(state='nope')['success'] is False
 
