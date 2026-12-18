@@ -201,6 +201,20 @@ def _commission(
 
 _DOC_NO_RE = re.compile(r'\d{3,6}')
 
+# Numbers in a cashier note that are not bill numbers, blanked out before
+# the search: amounts with thousand groups ("17.325.000", "200,000,000"),
+# dates ("12/5", "29/12/2024") and bank accounts ("VCB 3952", "MB 9999").
+_NOT_A_BILL_RE = re.compile(
+    r'(?<![\d.,])\d{1,3}(?:[.,]\d{3}){2,}(?!\d)'
+    r'|(?<!\d)\d{1,2}/\d{1,2}(?:/\d{2,4})?(?![\d/])'
+    r'|\b(?:VCB|MB|ACB|TCB|BIDV|VTB|VIB|TPB|VPB|SCB|HDB|STK|TK)[\s:#.\-]*\d+',
+    re.IGNORECASE,
+)
+
+
+def _blank_non_bill_numbers(text: str) -> str:
+    return _NOT_A_BILL_RE.sub(lambda m: ' ' * len(m.group(0)), text)
+
 
 # A store code written right before or after a bill number: "RWT 1001",
 # "RWT-1001", "1001/RWT", "RWT#1001". Only codes that really are stores count.
@@ -214,7 +228,7 @@ def bill_refs_in_note(note: Optional[str], store_codes: Optional[Set[str]] = Non
     before the number (preferred) or directly after it, and is a known code."""
     if not note:
         return []
-    text = str(note)
+    text = _blank_non_bill_numbers(str(note))
     codes = {c.upper() for c in (store_codes or set()) if c}
     out: List[Tuple[str, Optional[str]]] = []
     for m in _DOC_NO_RE.finditer(text):
@@ -236,7 +250,7 @@ def doc_numbers_in_note(note: Optional[str]) -> List[str]:
     if not note:
         return []
     out: List[str] = []
-    for m in _DOC_NO_RE.findall(str(note)):
+    for m in _DOC_NO_RE.findall(_blank_non_bill_numbers(str(note))):
         if m not in out:
             out.append(m)
     return out

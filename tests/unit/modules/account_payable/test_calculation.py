@@ -442,6 +442,28 @@ class TestSuggestions:
         assert calc.bill_refs_in_note(None, self.STORES) == []
         assert calc.bill_refs_in_note('RWTX 1001', self.STORES) == [('1001', None)]
 
+    def test_several_bills_in_one_note_are_all_suggested_in_note_order(self):
+        bills = [{**b, 'available': 5 * M} for b in self.BILLS]
+        for note in ['CLEAR CONG NO BILL #1003,1001', 'bill #1003 +#1001', '1003 & 1001', '1003 VA 1 PHAN BILL #1001']:
+            out = calc.suggest_allocation(note=note, open_bills=bills, budgets=[('cash_card', 8 * M)])
+            assert [(s['bill_sid'], s['amount'], s['reason']) for s in out] == [
+                ('B3', 5 * M, 'note'), ('B1', 3 * M, 'note')], note
+
+    @pytest.mark.parametrize('note', [
+        'TT 17.325.000 VND',            # amount with thousand groups
+        'TT 200,000,000 VND',
+        'lam lai bill (29/12/2024)',    # date
+        'ngay 12/5',
+        'CK VCB 3952', 'CK VCB3952', 'MB 9999', 'STK: 1001',  # bank accounts
+    ])
+    def test_amounts_dates_and_bank_accounts_are_not_bill_numbers(self, note):
+        assert calc.bill_refs_in_note(note) == []
+
+    def test_bill_numbers_survive_next_to_amounts_and_dates(self):
+        note = 'CLEAR BILL # 2561,2570, 2603 VA 1 PHAN BILL # 2642 : 200,000,000 VND (12/5)\nVCB 3952'
+        assert [n for n, _ in calc.bill_refs_in_note(note)] == ['2561', '2570', '2603', '2642']
+        assert [n for n, _ in calc.bill_refs_in_note('BILL #3160/3168')] == ['3160', '3168']
+
     def test_doc_numbers_in_note(self):
         assert calc.doc_numbers_in_note('HD 1003, 1003 & 98 / 12345') == ['1003', '12345']
         assert calc.doc_numbers_in_note(None) == []

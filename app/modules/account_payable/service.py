@@ -610,9 +610,12 @@ class AccountPayableService:
         return {'success': True, 'data': data}
 
     def _payments_view(self, only: Optional[str] = None) -> Dict[str, Any]:
-        meta = self.repository.get_charge_payments()
-        if only is not None:
-            meta = [p for p in meta if p['payment_doc_sid'] == only]
+        # All payments are walked even for one row: an earlier unmapped
+        # payment's suggestion changes what is left for later ones.
+        meta = sorted(
+            self.repository.get_charge_payments(),
+            key=lambda p: (p.get('payment_date') or '', calc._doc_no_key(p.get('payment_doc_no'))),
+        )
         ledger = self.repository.fetch_ledger_events()
         ledger_bills = {
             str(r['doc_sid']): r for r in ledger if int(r.get('charge_amount') or 0) > 0
@@ -689,6 +692,11 @@ class AccountPayableService:
         for sid, b in snap_by_bill.items():
             doc_no_by_bill.setdefault(sid, b['doc_no'])
 
+        # What earlier unmapped payments' notes already claim, by bill, so a
+        # later payment naming the same bill is offered only the rest. Only
+        # note-named amounts carry forward: an "oldest" fill is a guess and
+        # must not starve a bill a later note names.
+        claimed: Dict[str, int] = {}
         rows_out: List[Dict[str, Any]] = []
         for p in meta:
             sid = p['payment_doc_sid']
@@ -708,7 +716,7 @@ class AccountPayableService:
             suggestion: List[Dict[str, Any]] = []
             if assign_state == 'unmapped' and p.get('customer_sid'):
                 candidates = [
-                    {**b, 'available': _available(b, sid)}
+                    {**b, 'available': _available(b, sid) - claimed.get(b['bill_sid'], 0)}
                     for b in bills_by_customer.get(p['customer_sid'], [])
                 ]
                 suggestion = calc.suggest_allocation(
@@ -717,6 +725,11 @@ class AccountPayableService:
                     budgets=[(calc.CASH_CARD, cash_amt), (calc.GIFT_CERTIFICATE, gift_amt)]
                     if (cash_amt + gift_amt) > 0 else [(calc.CASH_CARD, p['amount'])],
                 )
+                for s_row in suggestion:
+                    if s_row['reason'] == 'note':
+                        claimed[s_row['bill_sid']] = claimed.get(s_row['bill_sid'], 0) + s_row['amount']
+            if only is not None and sid != only:
+                continue
             rows_out.append({
                 'payment_doc_sid':             sid,
                 'payment_doc_no':              p.get('payment_doc_no'),

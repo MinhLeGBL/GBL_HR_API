@@ -129,6 +129,13 @@ released; its fix is part of the new engine.
     store. Still ambiguous → not suggested as named; oldest-first applies
     and the user picks. Only known store codes count ("HD 1001" is not a
     store).
+    A note naming several bills ("#2561,2570 và 1 phần #2642", "3214 & 3222")
+    gets each of them, in note order, until the payment runs out. Amounts
+    ("200,000,000"), dates ("29/12/2024") and bank accounts ("VCB 3952")
+    are not read as bill numbers. Unmapped payments are suggested in date
+    order: what an earlier note already claims on a bill is not offered
+    again to a later payment naming it (oldest-first fills don't carry
+    forward — they are guesses).
   - `bills` lists the assignable bills **without remaining amounts**.
   - The filter is `?state=`; it replaces `?status=`.
 - **Removed:**
@@ -178,8 +185,8 @@ shows the baseline (bills as recorded, no mappings applied).
 #### Tests
 
 - **New:**
-  - `test_calculation.py` (49, incl. store-aware suggestions)
-  - `test_service_v3.py` (49, incl. the pre-first-run baseline)
+  - `test_calculation.py` (59, incl. store-aware and multi-bill suggestions)
+  - `test_service_v3.py` (51, incl. the pre-first-run baseline and chained suggestions)
   - `test_repository_and_store.py` (19)
 - **Removed** (`test(remove):`), because they tested the per-read replay,
   the old queue and the bill-cap rules:

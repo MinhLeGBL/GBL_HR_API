@@ -451,6 +451,37 @@ class TestPaymentsView:
         assert [(s['bill_sid'], s['amount'], s['reason']) for s in sug] == [
             ('13', 5 * M, 'note'), ('11', 1 * M, 'oldest')]
 
+    def test_earlier_unmapped_payment_takes_its_share_first(self, svc, st, repo):
+        # 31 pays part of bill 100; 32, a week later, names 100 and 102:
+        # it is offered only what 31 left on 100, then 102.
+        repo.fetch_ledger_events.return_value = [
+            _row('11', '100', 10 * M, '2026-10-01'), _row('13', '102', 5 * M, '2026-10-02'),
+        ]
+        repo.get_charge_payments.return_value = [
+            self._meta('32', '302', 8 * M, note='bill #100, #102', d='2026-10-12'),
+            self._meta('31', '301', 6 * M, note='1 phan bill #100', d='2026-10-05'),
+        ]
+        sug = {p['payment_doc_sid']: [(s['bill_sid'], s['amount'], s['reason']) for s in p['suggestion']]
+               for p in svc.get_payments()['data']['payments']}
+        assert sug['31'] == [('11', 6 * M, 'note')]
+        assert sug['32'] == [('11', 4 * M, 'note'), ('13', 4 * M, 'note')]
+        # Reloading one row gives the same answer as the full list.
+        row = svc._payment_row('32')
+        assert [(s['bill_sid'], s['amount']) for s in row['suggestion']] == [('11', 4 * M), ('13', 4 * M)]
+
+    def test_an_oldest_fill_does_not_carry_forward(self, svc, st, repo):
+        # 31's note names nothing open, so it falls back to oldest (bill 100);
+        # 32's note names 100 and still gets all of it.
+        repo.fetch_ledger_events.return_value = [_row('11', '100', 10 * M, '2026-10-01')]
+        repo.get_charge_payments.return_value = [
+            self._meta('31', '301', 6 * M, note='lam lai bill #999', d='2026-10-05'),
+            self._meta('32', '302', 10 * M, note='bill #100', d='2026-10-12'),
+        ]
+        sug = {p['payment_doc_sid']: [(s['bill_sid'], s['amount'], s['reason']) for s in p['suggestion']]
+               for p in svc.get_payments()['data']['payments']}
+        assert sug['31'] == [('11', 6 * M, 'oldest')]
+        assert sug['32'] == [('11', 10 * M, 'note')]
+
     def test_bad_state(self, svc, st):
         assert svc.get_payments(state='nope')['success'] is False
 
