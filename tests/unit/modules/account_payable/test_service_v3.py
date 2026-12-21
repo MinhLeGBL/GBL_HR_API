@@ -369,7 +369,32 @@ class TestReconcileDraft:
     def test_priority_items_too_small(self, svc, st, repo):
         repo.get_bill_items.return_value = [{'bill_sid': '11', 'upc': 'A', 'revenue_with_vat': 1 * M}]
         out = svc.reconcile('21', [{'bill_sid': '11', 'amount': 5 * M, 'items': ['A']}])
-        assert out['success'] is False and 'combined revenue' in out['error']
+        assert out['success'] is False and 'still outstanding' in out['error']
+
+    def test_priority_item_takes_only_what_other_payments_left(self, svc, st, repo):
+        # Duong Thi Da Thao: #2443 drafted 22,348,300 to item A; #2444 (90,000)
+        # for the same item can only take the 90,000 that is left on it.
+        repo.get_bill_items.return_value = [
+            {'bill_sid': '11', 'upc': 'A', 'revenue_with_vat': 22_438_300},
+            {'bill_sid': '11', 'upc': 'B', 'revenue_with_vat': 10 * M},
+        ]
+        st['load_drafts'].return_value = {'99': [
+            {'bill_sid': '11', 'amount_applied': 22_348_300, 'tender_category': 'cash_card',
+             'items': [{'upc': 'A', 'amount_assigned': 22_348_300}]}]}
+        assert svc.reconcile('21', [{'bill_sid': '11', 'amount': 90_000, 'items': ['A']}])['success']
+        assert st['replace_drafts'].call_args.args[2] == [('11', 90_000, 'cash_card', [('A', 90_000)])]
+        out = svc.reconcile('21', [{'bill_sid': '11', 'amount': 100_000, 'items': ['A']}])
+        assert out['success'] is False and '90,000' in out['error']
+        # With B after A, the excess spills to B.
+        svc.reconcile('21', [{'bill_sid': '11', 'amount': 100_000, 'items': ['A', 'B']}])
+        assert st['replace_drafts'].call_args.args[2][0][3] == [('A', 90_000), ('B', 10_000)]
+
+    def test_payments_own_draft_does_not_count_against_it(self, svc, st, repo):
+        repo.get_bill_items.return_value = [{'bill_sid': '11', 'upc': 'A', 'revenue_with_vat': 5 * M}]
+        st['load_drafts'].return_value = {'21': [
+            {'bill_sid': '11', 'amount_applied': 5 * M, 'tender_category': 'cash_card',
+             'items': [{'upc': 'A', 'amount_assigned': 5 * M}]}]}
+        assert svc.reconcile('21', [{'bill_sid': '11', 'amount': 5 * M, 'items': ['A']}])['success']
 
     @pytest.mark.parametrize('alloc,msg', [
         ({'bill_sid': 'x', 'amount': 1}, 'numeric'),
@@ -686,6 +711,40 @@ class TestBillItems:
         assert out['success'] is True
         assert out['data'][0]['auto_release_rate'] == 0.01
         assert out['data'][0]['revenue_type'] == 'jewelry'
+
+    def test_outstanding_after_other_payments_drafts(self, svc, st, repo):
+        repo.get_bill_items.return_value = [
+            {'bill_sid': '11', 'upc': 'A', 'revenue_with_vat': 6 * M, 'qty': 1},
+            {'bill_sid': '11', 'upc': 'B', 'revenue_with_vat': 4 * M, 'qty': 1},
+        ]
+        st['latest_run'].return_value = {'id': 4}
+        st['snap_bills'].return_value = [{'bill_sid': '11', 'original': 10 * M, 'returned': 0}]
+        st['load_drafts'].return_value = {
+            '21': [{'bill_sid': '11', 'amount_applied': 5 * M, 'tender_category': 'cash_card',
+                    'items': [{'upc': 'A', 'amount_assigned': 5 * M}]}],
+            # proportional: 1M of a 10M charge covers 10% of every item
+            '22': [{'bill_sid': '11', 'amount_applied': 1 * M, 'tender_category': 'cash_card',
+                    'items': None}],
+            '23': [{'bill_sid': '12', 'amount_applied': 9 * M, 'tender_category': 'cash_card',
+                    'items': None}],
+        }
+        rows = {i['upc']: i for i in svc.get_bill_items('11')['data']}
+        assert (rows['A']['paid_elsewhere'], rows['A']['outstanding']) == (5_600_000, 400_000)
+        assert (rows['B']['paid_elsewhere'], rows['B']['outstanding']) == (400_000, 3_600_000)
+        # Editing #21 itself: its own draft is left out.
+        rows = {i['upc']: i for i in svc.get_bill_items('11', '21')['data']}
+        assert rows['A']['outstanding'] == 5_400_000
+
+    def test_outstanding_never_below_zero(self, svc, st, repo):
+        repo.get_bill_items.return_value = [{'bill_sid': '11', 'upc': 'A', 'revenue_with_vat': 1 * M}]
+        st['load_drafts'].return_value = {'21': [
+            {'bill_sid': '11', 'amount_applied': 3 * M, 'tender_category': 'cash_card',
+             'items': [{'upc': 'A', 'amount_assigned': 3 * M}]}]}
+        row = svc.get_bill_items('11', '22')['data'][0]
+        assert (row['paid_elsewhere'], row['outstanding']) == (1 * M, 0)
+
+    def test_bad_payment_sid(self, svc, st):
+        assert svc.get_bill_items('11', 'x')['success'] is False
 
     def test_no_lines_is_not_found(self, svc, st):
         assert svc.get_bill_items('11').get('not_found') is True
