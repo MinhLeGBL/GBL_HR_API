@@ -11,6 +11,7 @@ Reads (token):
   GET  /customers/<customer_sid>/statement
   GET  /bills/<bill_sid>
   GET  /bills/<bill_sid>/items              live lines, for the item picker
+       ?payment_doc_sid=  (3.5.0) leave that payment's draft out of paid_elsewhere
   GET  /payments?state=unmapped|draft|calculated|remake|conflict
 
 Draft writes (manager):
@@ -124,7 +125,8 @@ def bill_items(bill_sid: str):
     """A bill's lines (live Oracle) for the item picker."""
     if not bill_sid.isdigit():
         return jsonify({'success': False, 'error': 'bill_sid must be a numeric string'}), 400
-    return _read(_service.get_bill_items(bill_sid))
+    payment_doc_sid = request.args.get('payment_doc_sid') or None
+    return _read(_service.get_bill_items(bill_sid, payment_doc_sid))
 
 
 @account_payable_bp.route('/payments', methods=['GET'])

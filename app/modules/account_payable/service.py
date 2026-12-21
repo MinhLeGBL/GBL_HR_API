@@ -541,27 +541,77 @@ class AccountPayableService:
                         {**ln, 'qty': gone_qty, 'revenue_with_vat': gone_rev})
         return kept, returned
 
-    def get_bill_items(self, bill_sid: str) -> Dict[str, Any]:
+    def get_bill_items(
+        self, bill_sid: str, payment_doc_sid: Optional[str] = None,
+    ) -> Dict[str, Any]:
         """A bill's lines straight from Oracle, with read-only rates — for
         the item picker, which must work for bills posted after the last
-        Calculate (not in the snapshot yet)."""
+        Calculate (not in the snapshot yet).
+
+        3.5.0: each line also carries `paid_elsewhere` (what the drafts of
+        every OTHER payment put on that item — `payment_doc_sid` is the one
+        being edited, left out) and `outstanding` (revenue − paid_elsewhere),
+        so a second payment for the same item sees only what is left."""
         if not str(bill_sid).isdigit():
             return {'success': False, 'error': 'bill_sid must be a numeric string'}
+        if payment_doc_sid is not None and not str(payment_doc_sid).isdigit():
+            return {'success': False, 'error': 'payment_doc_sid must be a numeric string'}
         items = self._kept_items([str(bill_sid)])[0].get(str(bill_sid), [])
         if not items:
             return {'success': False, 'not_found': True,
                     'error': f'Bill {bill_sid} has no kept lines in Oracle'}
+        paid: Dict[str, int] = {}
         try:
             with self._tx() as cur:
                 auto = store.load_auto_rates(cur, [str(bill_sid)])
                 custom = store.load_custom_rates(cur, [str(bill_sid)])
+                paid = self._item_paid_elsewhere(cur, str(bill_sid), items, payment_doc_sid)
         except Exception:
             auto, custom = {}, {}
-        return {'success': True, 'data': [
-            self._item_to_wire(it, auto.get((str(bill_sid), it['upc'])),
-                               custom.get((str(bill_sid), it['upc'])))
-            for it in items
-        ]}
+        out = []
+        for it in items:
+            wire = self._item_to_wire(it, auto.get((str(bill_sid), it['upc'])),
+                                      custom.get((str(bill_sid), it['upc'])))
+            wire['paid_elsewhere'] = min(paid.get(it['upc'], 0), max(0, wire['revenue']))
+            wire['outstanding'] = max(0, wire['revenue'] - wire['paid_elsewhere'])
+            out.append(wire)
+        return {'success': True, 'data': out}
+
+    @staticmethod
+    def _item_paid_elsewhere(
+        cur, bill_sid: str, lines: List[Dict[str, Any]], exclude_payment: Optional[str],
+    ) -> Dict[str, int]:
+        """{upc: amount} the drafts of every payment except `exclude_payment`
+        have put on each kept line of the bill.
+
+        A priority row counts its `amount_assigned` per item. A proportional
+        row covers every line by the same fraction of the bill's net charge
+        (the release maths' factor), i.e. revenue × amount / net charge. Net
+        charge comes from the last run; a bill not in it yet uses the sum of
+        its kept revenue."""
+        revs = {str(ln['upc']): int(ln.get('revenue_with_vat') or 0) for ln in lines}
+        net_charge = sum(max(0, v) for v in revs.values())
+        run = store.latest_run(cur, 'success')
+        if run is not None:
+            snap = store.snap_bills(cur, run['id'], bill_sids=[bill_sid])
+            if snap:
+                net_charge = int(snap[0]['original']) - int(snap[0].get('returned') or 0)
+        out: Dict[str, float] = {}
+        for pay, rows in store.load_drafts(cur).items():
+            if exclude_payment is not None and str(pay) == str(exclude_payment):
+                continue
+            for r in rows:
+                if str(r['bill_sid']) != bill_sid:
+                    continue
+                if r.get('items'):
+                    for i in r['items']:
+                        out[str(i['upc'])] = out.get(str(i['upc']), 0) + int(i['amount_assigned'])
+                elif net_charge > 0:
+                    factor = min(1.0, int(r['amount_applied']) / float(net_charge))
+                    for upc, rev in revs.items():
+                        if rev > 0:
+                            out[upc] = out.get(upc, 0) + rev * factor
+        return {u: int(round(v)) for u, v in out.items()}
 
     @staticmethod
     def _item_to_wire(item_row: Dict[str, Any], auto: Optional[Dict[str, Any]],
@@ -989,14 +1039,24 @@ class AccountPayableService:
                         f'this payment ({payment.get("payment_date")}). A payment can only pay '
                         'bills posted before it.')}
 
-        # Priority items.
+        # Priority items. 3.5.0: each item takes at most what is still
+        # outstanding on it after the drafts of every other payment, so two
+        # payments for one item fill it once, not twice.
         to_write: List[Tuple[str, int, str, Optional[List[Tuple[str, int]]]]] = []
         priority_sids = sorted({b for b, _a, items, _t in validated if items})
         rev_by_bill: Dict[str, Dict[str, int]] = {}
         if priority_sids:
-            for b_sid, lines in self._kept_items(priority_sids)[0].items():
-                for r in lines:
-                    rev_by_bill.setdefault(b_sid, {})[r['upc']] = int(r.get('revenue_with_vat') or 0)
+            kept = self._kept_items(priority_sids)[0]
+            try:
+                with self._tx() as cur:
+                    for b_sid, lines in kept.items():
+                        paid = self._item_paid_elsewhere(cur, b_sid, lines, str(payment_doc_sid))
+                        for r in lines:
+                            rev = int(r.get('revenue_with_vat') or 0)
+                            rev_by_bill.setdefault(b_sid, {})[r['upc']] = max(
+                                0, rev - min(paid.get(r['upc'], 0), max(0, rev)))
+            except _DbUnavailable as e:
+                return {'success': False, 'error': str(e)}
         for b_sid, amt, items, tender in validated:
             assigned = None
             if items:
@@ -1008,8 +1068,9 @@ class AccountPayableService:
                     assigned = self._assign_per_item(items, revs, amt)
                 except ValueError:
                     return {'success': False, 'error': (
-                        f'amount ({amt:,}) exceeds the combined revenue '
-                        f'({sum(revs[u] for u in items):,}) of the selected items')}
+                        f'amount ({amt:,}) exceeds what is still outstanding '
+                        f'({sum(revs[u] for u in items):,}) on the selected items '
+                        'after the other payments\' drafts')}
             to_write.append((b_sid, amt, tender, assigned))
 
         try:

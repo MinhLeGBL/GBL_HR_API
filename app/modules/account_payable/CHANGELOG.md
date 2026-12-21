@@ -3,6 +3,29 @@
 All notable changes to this module. Versioning per
 [CLAUDE.md → Branch & Version Conventions](../../../CLAUDE.md).
 
+## [3.5.0] — 2026-12-21
+
+### Added — per-item outstanding in the item picker; priority fill respects it
+
+Case (Duong Thi Da Thao, bill #2436): payments #2443 (22,348,300) and #2444
+(90,000) both pay item 223768 (22,438,300). After #2443 was drafted to that
+item, #2444's picker still showed the item's full revenue, and the save check
+capped each item at its full revenue too, ignoring other payments' drafts.
+
+- `GET /bills/<sid>/items?payment_doc_sid=` — each line gains
+  `paid_elsewhere` (what the drafts of every OTHER payment put on that item)
+  and `outstanding` (revenue − paid_elsewhere, never below 0). The named
+  payment's own draft is left out, so re-editing it does not count against
+  itself. Priority rows count `amount_assigned`; proportional rows cover each
+  line by amount / net charge (net charge from the last run, else the sum of
+  kept revenue) — the same factor the release maths uses.
+- `POST /reconcile` priority fill: each item takes at most its `outstanding`
+  (not its revenue), so the excess spills to the next picked item; if the
+  picked items cannot absorb the amount the save is refused with
+  "exceeds what is still outstanding (…) on the selected items".
+- Read-only, no schema change. Drafts of payments dated after this one count
+  too: two payments can never put more on one item than its revenue.
+
 ## [3.4.0] — 2026-12-18
 
 ### Changed — a payment only pays bills posted on or before its own day
