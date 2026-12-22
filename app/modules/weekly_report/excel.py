@@ -51,7 +51,13 @@ _LABELS = {
     'qty_returned':          'Qty returned',
 }
 
-METRIC_COLUMNS = [(_LABELS[key], key, unit) for key, unit in METRICS]
+# Item-return figures are NOT exported (user, 2026-12-22): the page still shows
+# them, but the downloaded workbook and the email attachment leave them out.
+# `total_sales` stays net of returns — only the return columns go.
+EXPORT_EXCLUDED_METRICS = frozenset({'returns_value', 'qty_returned'})
+
+METRIC_COLUMNS = [(_LABELS[key], key, unit) for key, unit in METRICS
+                  if key not in EXPORT_EXCLUDED_METRICS]
 
 # The company's own palette, lifted from the "P&L overview" sheet of the Runway
 # Company Overview deck so the attachment looks like the rest of the reporting
@@ -311,6 +317,8 @@ def _write_period_sheet(ws, label, windows, cur_data, prior_data):
     #   px = round(width * 7) + 5
     #   A(11) + B(10) + 2 value blocks(518px each) + delta block(539px)
     #   = 82 + 75 + 1036 + 539 = 1732px at 100% zoom
+    # (0.21.0: the two return metrics are no longer exported, so each block is
+    # six columns and all three fit more easily than the figures below say.)
     # An eighth metric (qty_returned, 0.15.0) pushed this past the ~1380px a
     # 15" MacBook shows. The prior block now opens COLLAPSED (0.9.0), which
     # hides 518px of it, so the current figures and the deltas still fit.
@@ -377,10 +385,13 @@ def _write_raw_sheet(ws, dept_rows):
 
     # Whole VND here, not millions: a single day x store x department row is
     # often under a million and would round to "0".
+    # No return columns (0.21.0): returns are not exported. So 'Sale net' here
+    # is sales BEFORE returns and will not sum to the period sheets' Sales,
+    # which are net of returns.
     headers = ['Day', 'Store code', 'Store name', 'Department',
-               'Sale net (VND, ex-VAT)', 'Return net (VND, ex-VAT)',
+               'Sale net (VND, ex-VAT)',
                'Sale gross (VND, list, ex-VAT)',
-               'Qty sold', 'Qty returned', 'Bills containing dept']
+               'Qty sold', 'Bills containing dept']
     # Same header band as the period sheets — it is one workbook, and a reader
     # who lands here from a tab should not feel they changed documents.
     for i, h in enumerate(headers, start=1):
@@ -395,15 +406,14 @@ def _write_raw_sheet(ws, dept_rows):
         ws.cell(r, 2, row['store_code'])
         ws.cell(r, 3, row['store_name'])
         ws.cell(r, 4, row['department'])
-        for i, key in enumerate(('sale_net', 'return_net', 'sale_gross'), start=5):
+        for i, key in enumerate(('sale_net', 'sale_gross'), start=5):
             ws.cell(r, i, row[key]).number_format = '#,##0'
-        ws.cell(r, 8, row['qty_sold']).number_format = '#,##0'
-        ws.cell(r, 9, row['qty_returned']).number_format = '#,##0'
-        ws.cell(r, 10, row['dept_bills']).number_format = '#,##0'
+        ws.cell(r, 7, row['qty_sold']).number_format = '#,##0'
+        ws.cell(r, 8, row['dept_bills']).number_format = '#,##0'
 
     ws.freeze_panes = 'A2'
     ws.auto_filter.ref = ws.dimensions
-    for col, width in zip('ABCDEFGHIJ', (12, 11, 26, 13, 20, 20, 24, 11, 13, 21)):
+    for col, width in zip('ABCDEFGH', (12, 11, 26, 13, 20, 24, 11, 21)):
         ws.column_dimensions[col].width = width
 
 
