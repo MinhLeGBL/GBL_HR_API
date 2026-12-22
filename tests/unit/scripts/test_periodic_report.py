@@ -324,7 +324,6 @@ class TestMetricColumns:
                  if unit in ('money', 'money1')]
         assert {key for _l, key, _u in money} == {
             'total_sales', 'avg_unit_price', 'avg_transaction_value',
-            'returns_value',
         }
         for lbl, _key, unit in money:
             assert lbl.endswith('(VND m)'), f'{lbl} must declare its unit'
@@ -340,8 +339,7 @@ class TestMetricColumns:
 
     def test_aggregate_totals_stay_whole_millions(self):
         by_key = {key: unit for _l, key, unit in pr.METRIC_COLUMNS}
-        for key in ('total_sales', 'returns_value'):
-            assert by_key[key] == 'money'
+        assert by_key['total_sales'] == 'money'
 
     def test_discount_amount_is_computed_but_not_displayed(self):
         # The rate carries the same information in a comparable unit, so the
@@ -351,10 +349,12 @@ class TestMetricColumns:
         assert 'total_discount_value' in pr.ZERO_METRICS
         assert 'avg_discount_pct' in {k for _l, k, _u in pr.METRIC_COLUMNS}
 
-    def test_eight_metrics_per_block(self):
-        # Seven until 0.15.0, when qty_returned joined returns_value: the value
-        # of what came back and how many items did are different problems.
-        assert len(pr.METRIC_COLUMNS) == 8
+    def test_six_metrics_per_block(self):
+        # Seven until 0.15.0, when qty_returned joined returns_value (eight);
+        # six since 0.21.0, when both return metrics left the export (the
+        # page keeps them).
+        assert len(pr.METRIC_COLUMNS) == 6
+        assert {'returns_value', 'qty_returned'} == set(pr.EXPORT_EXCLUDED_METRICS)
 
     def test_millions_format_scales_by_two_thousands(self):
         # Two trailing commas in an Excel format divide the DISPLAYED value by
@@ -364,7 +364,7 @@ class TestMetricColumns:
 
     def test_counts_are_not_scaled(self):
         counts = [key for _l, key, unit in pr.METRIC_COLUMNS if unit == 'count']
-        assert counts == ['qty_sold', 'bills', 'qty_returned']
+        assert counts == ['qty_sold', 'bills']
         assert ',,' not in pr.COUNT_FORMAT
 
     def test_percentage_metric_is_the_only_pct_unit(self):
@@ -395,9 +395,11 @@ class TestDeltaPolarity:
         assert pr.LOWER_IS_BETTER == {'avg_discount_pct', 'returns_value',
                                       'qty_returned'}
 
-    def test_every_inverted_metric_is_actually_displayed(self):
+    def test_every_inverted_metric_is_displayed_or_deliberately_excluded(self):
+        # The return metrics are still inverted (the page colours them) but
+        # are not exported since 0.21.0.
         shown = {k for _l, k, _u in pr.METRIC_COLUMNS}
-        assert pr.LOWER_IS_BETTER <= shown
+        assert pr.LOWER_IS_BETTER <= shown | set(pr.EXPORT_EXCLUDED_METRICS)
 
     @pytest.mark.parametrize('key,delta,expect_bad', [
         # Higher is better -> a fall is bad.
