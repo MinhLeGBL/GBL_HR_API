@@ -43,9 +43,10 @@ Only cash/card payment applications release. Per bill item:
   required, it carries the category).
 - revenue_basis = revenue_with_vat / 1.1, except hand_carry (with VAT).
   Suitcase (TVL, TIT) pays a flat 500,000 × qty × factor instead.
-- factor, proportional mode = amount_applied / net_charge, where
-  net_charge = original − returned. With no return this is the old
-  amount_applied / original_charge.
+- factor, proportional mode = covered / item revenue, where `covered`
+  comes from `item_coverage` (3.6.0): the row spreads over the items still
+  outstanding after the bill's priority rows. With no priority row on the
+  bill this is amount_applied / net_charge, net_charge = original − returned.
 - factor, priority mode (items listed) = amount_assigned / item revenue.
 - Returned lines are netted out of the bill's items (matched by UPC and
   employee), so a paid-off bill releases exactly the kept items.
@@ -330,6 +331,60 @@ def net_bill_items(
             back_rev -= max(0, take_rev)
             back_qty -= max(0, take_qty)
     return dict(by_bill)
+
+
+def item_coverage(
+    revenues: Dict[str, int], net_charge: int, rows: List[Dict[str, Any]],
+) -> List[Dict[str, float]]:
+    """How much of each item every payment row on ONE bill covers (3.6.0).
+
+    `revenues` is {upc: item revenue}; `rows` are the bill's payment rows,
+    each {'amount': int, 'items': [{'upc', 'amount_assigned'}] or None}.
+    Returns one {upc: covered} per row, in the order given.
+
+    Priority rows (items listed) go first and cover exactly what they
+    assign. Proportional ("default") rows then spread over the items still
+    outstanding only, in proportion to what is outstanding on each, so an
+    item another payment already paid in full gets nothing. A row's
+    reach in revenue terms is amount × total revenue / net charge, which
+    is the old revenue × amount / net charge whenever no priority row
+    touched the bill (and proportional rows stay order-independent).
+    """
+    revs = {str(u): max(0, int(v or 0)) for u, v in revenues.items()}
+    outstanding: Dict[str, float] = dict(revs)
+    out: List[Dict[str, float]] = [{} for _ in rows]
+    for idx, r in enumerate(rows):
+        if not r.get('items'):
+            continue
+        cov: Dict[str, float] = {}
+        for it in r['items']:
+            upc = str(it['upc'])
+            amt = float(it.get('amount_assigned') or 0)
+            if amt <= 0:
+                continue
+            cov[upc] = cov.get(upc, 0.0) + amt
+            if upc in outstanding:
+                outstanding[upc] = max(0.0, outstanding[upc] - amt)
+        out[idx] = cov
+    total_rev = sum(revs.values())
+    if net_charge <= 0 or total_rev <= 0:
+        return out
+    for idx, r in enumerate(rows):
+        if r.get('items'):
+            continue
+        open_total = sum(outstanding.values())
+        if open_total <= 0:
+            continue
+        reach = float(r.get('amount') or 0) * total_rev / float(net_charge)
+        f = min(1.0, max(0.0, reach / open_total))
+        cov = {}
+        for upc, left in outstanding.items():
+            if left > 0:
+                cov[upc] = left * f
+        for upc, c in cov.items():
+            outstanding[upc] -= c
+        out[idx] = cov
+    return out
 
 
 # ---------------------------------------------------------------------
@@ -701,9 +756,32 @@ def calculate(
     })
     items_by_bill = net_bill_items(bill_items, return_items, return_to_bill)
 
+    # 3.6.0: per-item coverage of every payment row (any tender — gift
+    # certificates pay items too), so a default row skips items that a
+    # priority row already paid in full.
+    upc_rev: Dict[str, Dict[str, int]] = {}
+    for sid, lines in items_by_bill.items():
+        acc: Dict[str, int] = {}
+        for ln in lines:
+            acc[str(ln.get('upc'))] = acc.get(str(ln.get('upc')), 0) + max(0, ln['net_revenue'])
+        upc_rev[sid] = acc
+    apps_by_bill: Dict[str, List[int]] = defaultdict(list)
+    for i, a in enumerate(applications):
+        if a['kind'] == 'payment':
+            apps_by_bill[a['bill_sid']].append(i)
+    coverage: Dict[int, Dict[str, float]] = {}
+    for sid, idxs in apps_by_bill.items():
+        b = bills[sid]
+        covs = item_coverage(
+            upc_rev.get(sid, {}), b['original'] - b['returned'],
+            [{'amount': applications[i]['amount'], 'items': applications[i].get('items')}
+             for i in idxs],
+        )
+        coverage.update(zip(idxs, covs))
+
     release: Dict[Tuple[str, str, str], float] = defaultdict(float)
     missing_release_lines = 0
-    for a in applications:
+    for a_idx, a in enumerate(applications):
         if a['kind'] != 'payment' or a['tender_category'] != CASH_CARD:
             continue
         b = bills[a['bill_sid']]
@@ -724,9 +802,13 @@ def calculate(
                 factor = assigned / float(line['gross_revenue'])
                 revenue, qty = line['gross_revenue'], line['gross_qty']
             else:
-                if net_charge <= 0 or line['net_revenue'] <= 0:
+                rev_upc = upc_rev.get(a['bill_sid'], {}).get(str(line.get('upc')), 0)
+                if net_charge <= 0 or line['net_revenue'] <= 0 or rev_upc <= 0:
                     continue
-                factor = a['amount'] / float(net_charge)
+                covered = coverage.get(a_idx, {}).get(str(line.get('upc')), 0.0)
+                if covered <= 0:
+                    continue
+                factor = covered / float(rev_upc)
                 revenue, qty = line['net_revenue'], line['net_qty']
             rated = item_rate(a['bill_sid'], line, auto_rates, custom_rates)
             if rated is None:
