@@ -389,6 +389,20 @@ class TestReconcileDraft:
         svc.reconcile('21', [{'bill_sid': '11', 'amount': 100_000, 'items': ['A', 'B']}])
         assert st['replace_drafts'].call_args.args[2][0][3] == [('A', 90_000), ('B', 10_000)]
 
+    def test_fully_paid_item_cannot_be_selected(self, svc, st, repo):
+        repo.get_bill_items.return_value = [
+            {'bill_sid': '11', 'upc': 'A', 'revenue_with_vat': 2 * M},
+            {'bill_sid': '11', 'upc': 'B', 'revenue_with_vat': 3 * M},
+        ]
+        st['load_drafts'].return_value = {'99': [
+            {'bill_sid': '11', 'amount_applied': 2 * M, 'tender_category': 'cash_card',
+             'items': [{'upc': 'A', 'amount_assigned': 2 * M}]}]}
+        # Even though B alone could absorb the amount, picking A is refused.
+        out = svc.reconcile('21', [{'bill_sid': '11', 'amount': 1 * M, 'items': ['A', 'B']}])
+        assert out['success'] is False and 'fully paid' in out['error']
+        st['replace_drafts'].assert_not_called()
+        assert svc.reconcile('21', [{'bill_sid': '11', 'amount': 1 * M, 'items': ['B']}])['success']
+
     def test_payments_own_draft_does_not_count_against_it(self, svc, st, repo):
         repo.get_bill_items.return_value = [{'bill_sid': '11', 'upc': 'A', 'revenue_with_vat': 5 * M}]
         st['load_drafts'].return_value = {'21': [
@@ -722,15 +736,16 @@ class TestBillItems:
         st['load_drafts'].return_value = {
             '21': [{'bill_sid': '11', 'amount_applied': 5 * M, 'tender_category': 'cash_card',
                     'items': [{'upc': 'A', 'amount_assigned': 5 * M}]}],
-            # proportional: 1M of a 10M charge covers 10% of every item
+            # proportional (3.6.0): 1M spreads over what is still open after
+            # #21 — A 1M, B 4M — so A takes 0.2M and B 0.8M
             '22': [{'bill_sid': '11', 'amount_applied': 1 * M, 'tender_category': 'cash_card',
                     'items': None}],
             '23': [{'bill_sid': '12', 'amount_applied': 9 * M, 'tender_category': 'cash_card',
                     'items': None}],
         }
         rows = {i['upc']: i for i in svc.get_bill_items('11')['data']}
-        assert (rows['A']['paid_elsewhere'], rows['A']['outstanding']) == (5_600_000, 400_000)
-        assert (rows['B']['paid_elsewhere'], rows['B']['outstanding']) == (400_000, 3_600_000)
+        assert (rows['A']['paid_elsewhere'], rows['A']['outstanding']) == (5_200_000, 800_000)
+        assert (rows['B']['paid_elsewhere'], rows['B']['outstanding']) == (800_000, 3_200_000)
         # Editing #21 itself: its own draft is left out.
         rows = {i['upc']: i for i in svc.get_bill_items('11', '21')['data']}
         assert rows['A']['outstanding'] == 5_400_000

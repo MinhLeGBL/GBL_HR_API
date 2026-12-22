@@ -327,6 +327,52 @@ class TestRelease:
         assert calc.released_for_month(out['release'], 2026, 4) == {'E1': {'fashion_fp': 100_000}}
         assert calc.released_for_month(out['release'], 2026, 3) == {}
 
+    def test_default_payment_skips_item_already_fully_paid(self):
+        # 3.6.0: P1 pays item A in full by priority; P2 has no items picked,
+        # so all of it goes to B — E1 (item A) gets nothing more from P2.
+        ledger = [bill('B', '1', 11 * M, '2026-01-01'),
+                  pay('P1', '2', 5_500_000, '2026-02-01'), pay('P2', '3', 5_500_000, '2026-04-01')]
+        items = [line('B', 'A', 5_500_000, emp='E1'), line('B', 'B', 5_500_000, emp='E2')]
+        auto = {('B', 'A'): rate(r=0.02), ('B', 'B'): rate(r=0.02)}
+        out = run(ledger, drafts={
+            'P1': [draft('B', 5_500_000, items=[{'upc': 'A', 'amount_assigned': 5_500_000}])],
+            'P2': [draft('B', 5_500_000)],
+        }, items=items, auto=auto)
+        assert [(r['employee_code'], r['month'], r['amount']) for r in out['release']] == [
+            ('E1', '2026-02', 100_000), ('E2', '2026-04', 100_000)]
+
+    def test_default_payment_is_unchanged_without_priority_rows(self):
+        items = [line('B', 'A', 6_600_000, emp='E1'), line('B', 'B', 4_400_000, emp='E2')]
+        auto = {('B', 'A'): rate(r=0.02), ('B', 'B'): rate(r=0.02)}
+        out = self._paid(5_500_000, items, auto)
+        # half of each item, as before 3.6.0
+        assert [(r['employee_code'], r['amount']) for r in out['release']] == [
+            ('E1', 60_000), ('E2', 40_000)]
+
+
+class TestItemCoverage:
+
+    def test_priority_first_then_default_over_what_is_open(self):
+        covs = calc.item_coverage({'A': 6 * M, 'B': 4 * M}, 10 * M, [
+            {'amount': 1 * M, 'items': None},
+            {'amount': 6 * M, 'items': [{'upc': 'A', 'amount_assigned': 6 * M}]},
+        ])
+        assert covs[1] == {'A': 6 * M}
+        assert covs[0] == {'B': 1 * M}           # A is fully paid: none of it
+
+    def test_all_items_paid_leaves_default_row_nothing(self):
+        covs = calc.item_coverage({'A': 2 * M}, 2 * M, [
+            {'amount': 2 * M, 'items': [{'upc': 'A', 'amount_assigned': 2 * M}]},
+            {'amount': 1 * M, 'items': None},
+        ])
+        assert covs[1] == {}
+
+    def test_default_rows_scale_by_charge_when_bill_was_partly_charged(self):
+        # 10M of items, only 5M went on account: paying 5M covers everything.
+        covs = calc.item_coverage({'A': 6 * M, 'B': 4 * M}, 5 * M,
+                                  [{'amount': 5 * M, 'items': None}])
+        assert covs[0] == {'A': 6 * M, 'B': 4 * M}
+
 
 # ----------------------------------------------------------------------
 # Employees and customers

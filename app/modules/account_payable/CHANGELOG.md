@@ -3,6 +3,34 @@
 All notable changes to this module. Versioning per
 [CLAUDE.md → Branch & Version Conventions](../../../CLAUDE.md).
 
+## [3.6.0] — 2026-12-22
+
+### Changed — a fully paid item takes no more money, picked or by default
+
+User rule: once other payments have paid an item in full, it can no longer be
+selected, and a payment drafted without picking items (the default,
+proportional mapping, which is also what every suggestion is) must not put
+anything on it either.
+
+- New `calculation.item_coverage(revenues, net_charge, rows)` — one source for
+  how a bill's payment rows cover its items. Priority rows cover exactly what
+  they assign and go first; proportional rows then spread over the items still
+  outstanding only, in proportion to what is outstanding on each (reach =
+  amount × total revenue / net charge). With no priority row on the bill this
+  equals the old revenue × amount / net charge, and proportional rows stay
+  order-independent.
+- Calculate: proportional release per line = covered / item revenue (was
+  amount / net charge for every line). All payment rows count toward coverage,
+  gift certificates included; release still comes from cash/card only.
+- `GET /bills/<sid>/items` `paid_elsewhere` / `outstanding` use the same maths.
+- `POST /reconcile` refuses a priority list that names an item with nothing
+  outstanding: "Item X is already fully paid by other payments' drafts and
+  cannot be selected" — even when the other picked items could absorb the
+  amount.
+- Production check (read-only, 2026-12-22): old vs new Calculate on live data —
+  release 500,000 both, 0 conflicts both; the one bill with item-picked drafts
+  has no default row on it, so nothing moves today. No schema change.
+
 ## [3.5.0] — 2026-12-21
 
 ### Added — per-item outstanding in the item picker; priority fill respects it

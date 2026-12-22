@@ -584,33 +584,32 @@ class AccountPayableService:
         """{upc: amount} the drafts of every payment except `exclude_payment`
         have put on each kept line of the bill.
 
-        A priority row counts its `amount_assigned` per item. A proportional
-        row covers every line by the same fraction of the bill's net charge
-        (the release maths' factor), i.e. revenue × amount / net charge. Net
-        charge comes from the last run; a bill not in it yet uses the sum of
-        its kept revenue."""
-        revs = {str(ln['upc']): int(ln.get('revenue_with_vat') or 0) for ln in lines}
+        Same maths as Calculate (`calc.item_coverage`): a priority row counts
+        its `amount_assigned` per item; a proportional row spreads over the
+        items still outstanding after the priority rows (3.6.0 — an item
+        already fully paid takes none of it). Net charge comes from the last
+        run; a bill not in it yet uses the sum of its kept revenue."""
+        revs: Dict[str, int] = {}
+        for ln in lines:
+            u = str(ln['upc'])
+            revs[u] = revs.get(u, 0) + int(ln.get('revenue_with_vat') or 0)
         net_charge = sum(max(0, v) for v in revs.values())
         run = store.latest_run(cur, 'success')
         if run is not None:
             snap = store.snap_bills(cur, run['id'], bill_sids=[bill_sid])
             if snap:
                 net_charge = int(snap[0]['original']) - int(snap[0].get('returned') or 0)
-        out: Dict[str, float] = {}
-        for pay, rows in store.load_drafts(cur).items():
+        rows: List[Dict[str, Any]] = []
+        for pay, drafts in store.load_drafts(cur).items():
             if exclude_payment is not None and str(pay) == str(exclude_payment):
                 continue
-            for r in rows:
-                if str(r['bill_sid']) != bill_sid:
-                    continue
-                if r.get('items'):
-                    for i in r['items']:
-                        out[str(i['upc'])] = out.get(str(i['upc']), 0) + int(i['amount_assigned'])
-                elif net_charge > 0:
-                    factor = min(1.0, int(r['amount_applied']) / float(net_charge))
-                    for upc, rev in revs.items():
-                        if rev > 0:
-                            out[upc] = out.get(upc, 0) + rev * factor
+            for r in drafts:
+                if str(r['bill_sid']) == bill_sid:
+                    rows.append({'amount': int(r['amount_applied']), 'items': r.get('items')})
+        out: Dict[str, float] = {}
+        for cov in calc.item_coverage(revs, net_charge, rows):
+            for upc, c in cov.items():
+                out[upc] = out.get(upc, 0) + c
         return {u: int(round(v)) for u, v in out.items()}
 
     @staticmethod
@@ -1064,6 +1063,11 @@ class AccountPayableService:
                 missing = [u for u in items if u not in revs]
                 if missing:
                     return {'success': False, 'error': f'UPC {missing[0]!r} is not part of bill {b_sid}'}
+                paid_off = [u for u in items if revs[u] <= 0]
+                if paid_off:
+                    return {'success': False, 'error': (
+                        f'Item {paid_off[0]} is already fully paid by other payments\' '
+                        'drafts and cannot be selected')}
                 try:
                     assigned = self._assign_per_item(items, revs, amt)
                 except ValueError:
