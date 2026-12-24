@@ -24,7 +24,7 @@ import threading
 import time
 from contextlib import contextmanager
 from datetime import date
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
 
 from app.core.database import get_postgres_connection
 from . import calculation as calc
@@ -117,6 +117,7 @@ class AccountPayableService:
                 cur.execute(Q.CREATE_RECONCILIATION_ITEMS_UPC_INDEX)
                 cur.execute(Q.CREATE_PAYMENT_REMAKES_TABLE)
                 cur.execute(Q.CREATE_PAYMENT_REMAKES_ACTIVE_INDEX)
+                cur.execute(Q.CREATE_RETURN_OVERRIDES_TABLE)
                 cur.execute(Q.CREATE_CUSTOM_RATES_TABLE)
                 cur.execute(Q.CREATE_BILL_VOIDS_TABLE)
                 cur.execute(Q.CREATE_BILL_VOIDS_BILL_INDEX)
@@ -185,7 +186,8 @@ class AccountPayableService:
     def _load_inputs(self, cur, *, strict: bool) -> Dict[str, Any]:
         """Everything the engine needs. With `strict`, any Oracle failure
         raises `OracleLoadError`."""
-        ledger = self.repository.fetch_ledger_events(strict=strict)
+        ledger = self.repository.fetch_ledger_events(
+            strict=strict, kept_returns=store.load_return_overrides(cur))
         if strict and not ledger:
             raise OracleLoadError('ledger: no rows returned')
         bill_sids = [str(r['doc_sid']) for r in ledger if int(r.get('charge_amount') or 0) > 0]
@@ -208,6 +210,16 @@ class AccountPayableService:
             'custom_rates': store.load_custom_rates(cur, bill_sids),
             'ledger_max_post_date': max(posted) if posted else None,
         }
+
+    def _kept_returns(self) -> Set[str]:
+        """3.7.0: return docs marked by hand as returned after their bill was
+        paid (`payable_return_overrides`). Empty if the table is unreadable,
+        i.e. every return leaves its bill — the default."""
+        try:
+            with self._tx() as cur:
+                return store.load_return_overrides(cur)
+        except Exception:
+            return set()
 
     def calculate(self, run_by: Optional[str]) -> Dict[str, Any]:
         """Run Calculate. All or nothing.
@@ -702,7 +714,7 @@ class AccountPayableService:
             self.repository.get_charge_payments(),
             key=lambda p: (p.get('payment_date') or '', calc._doc_no_key(p.get('payment_doc_no'))),
         )
-        ledger = self.repository.fetch_ledger_events()
+        ledger = self.repository.fetch_ledger_events(kept_returns=self._kept_returns())
         ledger_bills = {
             str(r['doc_sid']): r for r in ledger if int(r.get('charge_amount') or 0) > 0
         }
@@ -988,7 +1000,8 @@ class AccountPayableService:
         carried: Dict[str, Any] = {}
         if validated:
             try:
-                ledger = self.repository.fetch_ledger_events(strict=True)
+                ledger = self.repository.fetch_ledger_events(
+                    strict=True, kept_returns=self._kept_returns())
             except OracleLoadError as e:
                 return {'success': False, 'error': f'Could not check the bills against Oracle ({e})'}
             # 3.2.0: only the payment's real money is assignable — a return
@@ -1190,7 +1203,8 @@ class AccountPayableService:
         if not isinstance(voided_by, str) or not voided_by.strip():
             return {'success': False, 'error': 'voided_by must be a non-empty string'}
         try:
-            ledger = self.repository.fetch_ledger_events(strict=True)
+            ledger = self.repository.fetch_ledger_events(
+                strict=True, kept_returns=self._kept_returns())
         except OracleLoadError as e:
             return {'success': False, 'error': f'Could not check the bill against Oracle ({e})'}
         bill = next((r for r in ledger if str(r['doc_sid']) == str(bill_sid)

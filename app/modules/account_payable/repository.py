@@ -20,7 +20,7 @@ partial load.
 IN lists are bound as :s0, :s1, ... and sent in chunks of
 `IN_CHUNK_SIZE` (Oracle refuses more than 1000 expressions in a list).
 """
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Set
 
 from app.core.database import get_oracle_connection
 from .queries import AccountPayableQueries
@@ -98,7 +98,9 @@ class AccountPayableRepository:
     # ------------------------------------------------------------------
     # Ledger
     # ------------------------------------------------------------------
-    def fetch_ledger_events(self, strict: bool = False) -> List[Dict[str, Any]]:
+    def fetch_ledger_events(
+        self, strict: bool = False, kept_returns: Optional[Set[str]] = None,
+    ) -> List[Dict[str, Any]]:
         """ORACLE_ALL_CHARGE_LEDGER rows, with returns and exchanges against
         a bill folded in (3.3.0 — returned items leave their bill, an
         exchange's new items are a bill of their own; see
@@ -117,7 +119,8 @@ class AccountPayableRepository:
             out.append(row)
         if not out:
             return out
-        return calc.fold_returns(out, self.get_ref_linked_docs(strict=strict))
+        return calc.fold_returns(out, self.get_ref_linked_docs(strict=strict),
+                                 kept_returns=kept_returns)
 
     def get_ref_linked_docs(self, strict: bool = False) -> List[Dict[str, Any]]:
         """Posted docs whose REF_SALE_SID is a charge bill (returns and

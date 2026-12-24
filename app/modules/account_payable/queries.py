@@ -99,6 +99,19 @@ class AccountPayableQueries:
             untagged_by     VARCHAR(255) NULL
         )
     """
+    # 3.7.0 — returns a person marked "returned after the bill was paid"
+    # (user, 2026-12-23: by default a returned item leaves its bill — the
+    # latest status — but a known late return can be kept on the bill by
+    # hand). The bill keeps the item's value; the money is the customer's.
+    CREATE_RETURN_OVERRIDES_TABLE = """
+        CREATE TABLE IF NOT EXISTS payable_return_overrides (
+            return_doc_sid  VARCHAR(40)  PRIMARY KEY,
+            bill_sid        VARCHAR(40)  NOT NULL,
+            reason          TEXT         NOT NULL,
+            set_by          VARCHAR(255) NOT NULL,
+            set_at          TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+        )
+    """
     CREATE_PAYMENT_REMAKES_ACTIVE_INDEX = """
         CREATE INDEX IF NOT EXISTS idx_payable_payment_remakes_active
             ON payable_payment_remakes(payment_doc_sid)

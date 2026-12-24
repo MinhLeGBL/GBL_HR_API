@@ -202,6 +202,12 @@ def load_remakes(cur) -> Dict[str, Dict[str, Any]]:
     return {r[0]: {'tagged_at': r[1], 'tagged_by': r[2]} for r in cur.fetchall()}
 
 
+def load_return_overrides(cur) -> Set[str]:
+    """3.7.0: return doc SIDs marked "returned after the bill was paid"."""
+    cur.execute('SELECT return_doc_sid FROM payable_return_overrides')
+    return {str(r[0]) for r in cur.fetchall()}
+
+
 def tag_remake(cur, payment_doc_sid: str, by: str) -> None:
     cur.execute('INSERT INTO payable_payment_remakes (payment_doc_sid, tagged_by) VALUES (%s, %s)',
                 (str(payment_doc_sid), by))

@@ -3,6 +3,30 @@
 All notable changes to this module. Versioning per
 [CLAUDE.md → Branch & Version Conventions](../../../CLAUDE.md).
 
+## [3.7.0] — 2026-12-23
+
+### Added — keep a late return on its bill, by hand
+
+User rule (2026-12-23): by default a returned item leaves its bill — the
+latest status, which is what assigning works from — whatever the return date.
+A date-aware automatic rule was built and rejected. But a return known to come
+after the bill was paid can be marked by hand.
+
+Case: a bill paid in full by one payment, then one item returned months later
+into the customer's account. The tool showed the bill short by that item and
+the same amount of the payment unassigned.
+
+- New table `payable_return_overrides` (return_doc_sid PK, bill_sid, reason,
+  set_by, set_at). No endpoint or UI: rows are set by hand.
+- `fold_returns(..., kept_returns=)`: a listed return takes nothing off its
+  bill, and what it put in the account is real money (never stripped from a
+  later account-funded payment). Commission still follows kept items only.
+- Every ledger read passes the list (`store.load_return_overrides`).
+- Production dry run (read-only), one return marked and its payment mapped in
+  full: only that customer moves — the bill shows fully paid, the payment's
+  unassigned amount drops to 0; 0 conflicts.
+- **Schema change: run `AccountPayableService().init_database()` after deploy.**
+
 ## [3.6.0] — 2026-12-22
 
 ### Changed — a fully paid item takes no more money, picked or by default

@@ -600,6 +600,33 @@ class TestFoldReturns:
         out = run(self._le_thao_an(), drafts={'P': [draft('B', 590_403_200)]})
         assert out['status'] == 'conflict'
 
+    # 3.7.0 — a bill paid in full, then one item (9,000,000) returned months
+    # later into the customer's account. By default the return leaves the bill
+    # (latest status); marked by hand as returned after payment, the bill keeps it.
+    def _late_return(self, kept):
+        ledger = [bill('B', '1000', 80_000_000, '2025-09-06'),
+                  pay('P', '1001', 80_000_000, '2025-09-26'),
+                  funded(pay('Q', '1003', 9_000_000, '2026-02-01'), 9_000_000)]
+        refs = [ref_doc('R', '1002', 'B', '2025-12-31', returned=9_000_000,
+                        account_net=-9_000_000)]
+        return by_sid(calc.fold_returns(ledger, refs, kept_returns=kept))
+
+    def test_by_default_a_late_return_still_leaves_the_bill(self):
+        rows = self._late_return(None)
+        assert rows['B']['charge_amount'] == 71_000_000
+        # its account credit is debt reduction: a later account payment loses it
+        assert rows['Q']['charge_amount'] == 0
+
+    def test_a_return_marked_after_payment_stays_on_the_bill(self):
+        rows = self._late_return({'R'})
+        assert rows['B']['charge_amount'] == 80_000_000
+        assert 'item_returns' not in rows['B']
+        # the account credit is real money: spending it later counts in full
+        assert rows['Q']['charge_amount'] == -9_000_000
+        out = run(list(rows.values()), drafts={'P': [draft('B', 80_000_000)]})
+        assert out['status'] == 'success'
+        assert (out['bills']['B']['original'], out['bills']['B']['remaining']) == (80_000_000, 0)
+
     def test_pure_return_credited_to_charge_shrinks_the_bill(self):
         # #691 → #678: Charge −15.27M. No return line, no credit: a smaller bill.
         ledger = [bill('B', '678', 326_772_300, '2024-06-01'),
