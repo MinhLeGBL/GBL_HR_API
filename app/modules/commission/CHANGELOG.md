@@ -3,6 +3,30 @@
 All notable changes to this module. Versioning per
 [CLAUDE.md → Branch & Version Conventions](../../../CLAUDE.md).
 
+## [3.3.0] — 2026-12-24
+
+### Changed — withholding uses Account Payable's assigned payments
+
+`get_unpaid_bill_amounts` (what a month's charge bills still owed at the end of
+that month) now takes each bill's balance from Account Payable's latest
+Calculate: the net charge less the payments assigned to it and dated in or
+before the month. It used to guess (REF link, then oldest bill first), which
+could disagree with the real assignments and so with the release.
+
+- A bill AP has not seen yet has nothing assigned and owes its full charge.
+- With no AP run at all (or a failed read) the old guess is kept.
+- Withheld = commission x still owed / the bill's sale total, as before.
+- Release is unchanged on this side: `compute_released_for_month` from AP.
+  See account_payable 3.8.0 for the matching release fixes.
+
+Rates: a bill's release uses its sale month's rates (`payable_bill_rates`),
+written when that month is calculated here. A month never calculated has no
+rates and releases 0; calculating it, then pressing Calculate in Account
+Payable, fills them in.
+
+Production check (read-only): month-end balances match the guess in most
+months and differ only where AP's assignments do.
+
 ## [3.2.0] — 2026-06-25
 
 ### Fixed — point-in-time `contract` / `is_manager` resolution (CR #75)

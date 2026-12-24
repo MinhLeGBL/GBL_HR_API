@@ -212,6 +212,10 @@ class TestComputeReleased:
         repo.fetch_ledger_events.assert_not_called()
 
     def test_falls_back_to_live_before_first_run(self, svc, st, repo):
+        # 3.8.0: the bill is from the month before — a payment inside the
+        # bill's own sale month releases nothing.
+        repo.fetch_ledger_events.return_value = [
+            _row('11', '100', 50 * M, '2026-09-20')] + [dict(x) for x in LEDGER[1:]]
         st['load_drafts'].return_value = {
             '21': [{'bill_sid': '11', 'amount_applied': 50 * M, 'tender_category': 'cash_card', 'items': None}],
             '22': [{'bill_sid': '11', 'amount_applied': 20 * M, 'tender_category': 'cash_card', 'items': None}],
@@ -221,8 +225,10 @@ class TestComputeReleased:
               'vendor_code': 'X', 'employee_code': 'E1'}] if item_type == 1 else [])
         st['load_auto_rates'].return_value = {('11', 'U'): {
             'revenue_type': 'fashion', 'fp_or_md': 'fp', 'effective_rate': 0.02}}
-        # The conflicting 20M row is skipped, the 50M payment releases fully.
-        assert svc.compute_released_for_month(2026, 10) == {'E1': {'fashion_fp': 1_000_000}}
+        # The conflicting 20M row is skipped, the 50M payment pays the whole
+        # charge. 3.8.0: the charge is 50M of a 55M sale, so it releases
+        # 50/55 of the item's 1,000,000 commission.
+        assert svc.compute_released_for_month(2026, 10) == {'E1': {'fashion_fp': 909_091}}
         assert repo.fetch_ledger_events.call_args.kwargs == {'strict': False, 'kept_returns': set()}
         st['insert_run'].assert_not_called()
 
@@ -234,6 +240,30 @@ class TestComputeReleased:
 def svc_cur(svc):
     with svc._tx() as c:
         return c
+
+
+class TestOwedAtMonthEnd:
+    """3.8.0 — month-end balances for commission's withholding."""
+
+    def test_reads_the_latest_run(self, svc, st):
+        st['latest_run'].return_value = _run()
+        with patch.object(store, 'snap_owed_at_month_end', return_value={'11': 5}) as q:
+            assert svc.owed_at_month_end(2026, 4) == {'11': 5}
+        q.assert_called_once_with(svc_cur(svc), 5, '2026-04', '2026-05-01')
+
+    def test_december_rolls_into_january(self, svc, st):
+        st['latest_run'].return_value = _run()
+        with patch.object(store, 'snap_owed_at_month_end', return_value={}) as q:
+            svc.owed_at_month_end(2026, 12)
+        assert q.call_args.args[2:] == ('2026-12', '2027-01-01')
+
+    def test_no_run_means_no_answer(self, svc, st):
+        st['latest_run'].return_value = None
+        assert svc.owed_at_month_end(2026, 4) is None
+
+    def test_a_failure_means_no_answer(self, svc, st):
+        st['latest_run'].side_effect = RuntimeError('db down')
+        assert svc.owed_at_month_end(2026, 4) is None
 
 
 # ----------------------------------------------------------------------

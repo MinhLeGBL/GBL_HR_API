@@ -3,6 +3,36 @@
 All notable changes to this module. Versioning per
 [CLAUDE.md → Branch & Version Conventions](../../../CLAUDE.md).
 
+## [3.8.0] — 2026-12-24
+
+### Fixed — release matches commission's withholding
+
+Commission withholds, for a month's charge bills, the commission on what each
+bill still owes at the end of that month. Release now gives back exactly that:
+
+- **A payment dated in the bill's own sale month releases nothing** — it was
+  never withheld. Before, it released too (about a third of cash payments
+  fall in their bill's month), which would pay that commission twice once
+  rates exist.
+- **Split-tender bills release their charge share only.** Many bills put
+  only part of the sale on account. Paying the
+  whole charge released all of the items' commission; it now releases
+  net_charge / net item revenue of it — what commission withheld.
+- **Held back (employees view)** = commission x still owed / net item revenue
+  (was / the charge, which over-stated split-tender bills the same way).
+- New `AccountPayableService.owed_at_month_end(year, month)` (store
+  `snap_owed_at_month_end`): month-end balances for commission's withholding
+  (commission 3.3.0), from the latest run. None without a run.
+
+Rates are unchanged: a bill's sale-month rate from `payable_bill_rates`; a
+missing one releases 0 until that commission month is calculated and
+Calculate is pressed again.
+
+Production check (read-only): 0 conflicts; release moves only where these
+rules apply, plus months whose rates were saved after the last run.
+
+No schema change.
+
 ## [3.7.0] — 2026-12-23
 
 ### Added — keep a late return on its bill, by hand
