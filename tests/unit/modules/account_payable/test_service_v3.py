@@ -372,7 +372,7 @@ class TestReconcileDraft:
         assert out['success'] is False and 'still outstanding' in out['error']
 
     def test_priority_item_takes_only_what_other_payments_left(self, svc, st, repo):
-        # Duong Thi Da Thao: #2443 drafted 22,348,300 to item A; #2444 (90,000)
+        # Customer B: #2443 drafted 22,348,300 to item A; #2444 (90,000)
         # for the same item can only take the 90,000 that is left on it.
         repo.get_bill_items.return_value = [
             {'bill_sid': '11', 'upc': 'A', 'revenue_with_vat': 22_438_300},
@@ -648,7 +648,7 @@ class TestPaymentsView:
         assert [b['bill_sid'] for b in svc.get_payments()['data']['bills']] == ['12']
 
     def test_exchange_is_two_bills_and_the_payment_its_real_money(self, svc, st, repo):
-        """Le Thao An: #1144 keeps 449,168,050 of items, exchange #1175 is a
+        """Customer F: #1144 keeps 449,168,050 of items, exchange #1175 is a
         61,771,500 bill, #1306 is worth 510,939,550 and the note suggests…"""
         from app.modules.account_payable import calculation as calc
         repo.fetch_ledger_events.return_value = calc.fold_returns(

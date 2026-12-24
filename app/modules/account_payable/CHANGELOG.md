@@ -59,7 +59,7 @@ anything on it either.
 
 ### Added — per-item outstanding in the item picker; priority fill respects it
 
-Case (Duong Thi Da Thao, bill #2436): payments #2443 (22,348,300) and #2444
+Case (Customer B, bill #2436): payments #2443 (22,348,300) and #2444
 (90,000) both pay item 223768 (22,438,300). After #2443 was drafted to that
 item, #2444's picker still showed the item's full revenue, and the save check
 capped each item at its full revenue too, ignoring other payments' drafts.
@@ -108,7 +108,7 @@ service (save refused, suggestion skips a later note-named bill).
 so #1144 still read 590,403,200 and listed the returned items. User decision
 (2026-12-18, after checking with accounting): when items of a bill come back,
 **the bill itself loses them**, and the new items of an exchange are a
-**separate outstanding bill**. Le Thao An: #1144 → 449,168,050 (7 kept
+**separate outstanding bill**. Customer F: #1144 → 449,168,050 (7 kept
 items); exchange #1175 → its own bill of 61,771,500 (the 2 new items);
 #1306 is worth 510,939,550 and is assigned across both.
 
@@ -141,9 +141,9 @@ module's `init_database()` after deploy, then **Calculate** (the stored run
 predates this model).
 
 Production dry run (read-only, 2026-12-18, the 32 live drafts): 0 conflicts;
-16 bills changed — #1144 449,168,050 + #1175 61,771,500; Le Thi Van #391/#396,
-#678, #1359, #1419/#1430, #1750, #2561, #3545; Bui Lan #3015, #3028/#3063,
-#3067; Nguyen Thi Linh Chi #1779; fully returned #1729, #3573, #4352, #2167
+16 bills changed — #1144 449,168,050 + #1175 61,771,500; Customer G #391/#396,
+#678, #1359, #1419/#1430, #1750, #2561, #3545; Customer A #3015, #3028/#3063,
+#3067; Customer J #1779; fully returned #1729, #3573, #4352, #2167
 leave the list. #1306 590,403,200 → 510,939,550; #700, #1363 → 0.
 
 Tests: `TestFoldReturns` (13, replacing 3.2.0's `TestAccountReturns`), service
@@ -158,7 +158,7 @@ Some returns and exchanges against a charge bill put their credit in the
 customer's account (**Payment on Account**) instead of taking it off the
 debt. Retail Pro later pays the debt from the account for the full original
 amount, so AP showed the customer paying for the items she returned — e.g.
-Le Thao An: bill #1144 590,403,200; exchange #1175 (25/11/2024) returned 3
+Customer F: bill #1144 590,403,200; exchange #1175 (25/11/2024) returned 3
 items and put 79,463,650 in her account; she transferred 510,939,550 (#1288);
 #1306 then paid 590,403,200 from the account.
 
@@ -240,7 +240,7 @@ in the last 24 months, while the ledger behind the overview, statement and
 Calculate takes **every** document of a customer with a charge bill in the
 last 24 months. Older payments showed as "unassigned" in a customer's
 statement but could not be found in Assign — 23 of 99 in production on
-2026-12-18 (e.g. Phan Lan Phuong's #554 of 2024-05-05), 4 of them with
+2026-12-18 (e.g. Customer O's #554 of 2024-05-05), 4 of them with
 drafts saved before they aged out (#1039, #1070, #1088, #1130) that could
 no longer be seen or edited. The list now uses the ledger's own
 `active_customers` scope, with no date floor on the payment itself.
@@ -1181,8 +1181,8 @@ bills. Examples spanning 2024-2025:
 | Customer | Note (translated intent) | FIFO matched | Verdict |
 |---|---|---|---|
 | To Thi Hanh | "khách thanh toán nợ **bill 5180**" | doc_no **1778** | WRONG |
-| Nguyen Thi Linh San | "Bill **3593**, khách tt công nợ" | doc_no 324, 538, 656, 753, 1168 | WRONG, fragmented across 5 oldest bills |
-| Nguyen Thi Linh San | "Bill **5172**, khách tt acc" | doc_no 1168 | WRONG |
+| Customer K | "Bill **3593**, khách tt công nợ" | doc_no 324, 538, 656, 753, 1168 | WRONG, fragmented across 5 oldest bills |
+| Customer K | "Bill **5172**, khách tt acc" | doc_no 1168 | WRONG |
 
 FIFO over-applies when employees write notes (or forget to). The
 silent default — "match to oldest open" — turns out wrong far more
@@ -1336,7 +1336,7 @@ rows (all 72 past-month payments are released via FIFO).
 
 - Queue size: 72 → 0 (all 72 false positives now correctly classified
   as released).
-- Bill view unchanged — doc 2797 (Le Thi Van partial, 38.4M with FIFO
+- Bill view unchanged — doc 2797 (Customer G partial, 38.4M with FIFO
   payment 2978 on 2026-05-29) still shows the same chronology.
 - 76 AP unit tests pass; smoke-verified bill view + queue against
   live data.

@@ -559,14 +559,14 @@ def by_sid(rows):
 
 
 class TestFoldReturns:
-    """Le Thao An: bill #1144 590,403,200 (18/11/2024). Exchange #1175
+    """Customer F: bill #1144 590,403,200 (18/11/2024). Exchange #1175
     (25/11) returned 3 items worth 141,235,150 and took 2 new ones worth
     61,771,500; Retail Pro put the net 79,463,650 in her account. #1306
     (26/12) paid 590,403,200 from the account (79.46M of it that credit).
     User (2026-12-18): #1144 keeps only the kept items, #1175 is its own
     bill for the 2 new items, and #1306 is worth 510,939,550."""
 
-    def _le_thao_an(self):
+    def _exchange_case(self):
         ledger = [
             bill('B', '1144', 590_403_200, '2024-11-18'),
             funded(pay('P', '1306', 590_403_200, '2024-12-26'), 590_403_200),
@@ -576,7 +576,7 @@ class TestFoldReturns:
         return calc.fold_returns(ledger, refs)
 
     def test_two_bills_kept_items_and_new_items(self):
-        rows = by_sid(self._le_thao_an())
+        rows = by_sid(self._exchange_case())
         b, x, p = rows['B'], rows['X'], rows['P']
         assert (b['charge_amount'], b['retail_pro_charge']) == (449_168_050, 590_403_200)
         assert b['item_returns'] == [{'doc_sid': 'X', 'doc_no': '1175', 'date': '2024-11-25',
@@ -588,7 +588,7 @@ class TestFoldReturns:
             {'doc_sid': 'X', 'doc_no': '1175', 'date': '2024-11-25', 'bill_sid': 'B', 'amount': 79_463_650}]}
 
     def test_the_payment_clears_both_bills(self):
-        out = run(self._le_thao_an(),
+        out = run(self._exchange_case(),
                   drafts={'P': [draft('B', 449_168_050), draft('X', 61_771_500)]})
         assert out['status'] == 'success'
         assert {k: (b['original'], b['remaining']) for k, b in out['bills'].items()} == {
@@ -597,7 +597,7 @@ class TestFoldReturns:
         assert out['summary']['total_owed'] == 0
 
     def test_the_old_full_mapping_does_not_fit(self):
-        out = run(self._le_thao_an(), drafts={'P': [draft('B', 590_403_200)]})
+        out = run(self._exchange_case(), drafts={'P': [draft('B', 590_403_200)]})
         assert out['status'] == 'conflict'
 
     # 3.7.0 — a bill paid in full, then one item (9,000,000) returned months
