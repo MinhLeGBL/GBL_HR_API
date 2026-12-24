@@ -540,6 +540,23 @@ def snap_employee_bills(cur, run_id: int, employee_code: str) -> List[Dict[str, 
     } for r in cur.fetchall()]
 
 
+def snap_owed_at_month_end(cur, run_id: int, month: str, next_month_first: str) -> Dict[str, int]:
+    """3.8.0: what each bill raised in `month` still owed at the end of that
+    month — net charge less the payments dated before `next_month_first`
+    (any tender). Later payments, and voids, are not taken off."""
+    cur.execute('''
+        SELECT b.bill_sid,
+               b.original - b.returned - COALESCE(SUM(a.amount) FILTER (
+                   WHERE a.kind = 'payment' AND a.applied_date < %s), 0)
+        FROM payable_snap_bills b
+        LEFT JOIN payable_snap_applications a
+               ON a.run_id = b.run_id AND a.bill_sid = b.bill_sid
+        WHERE b.run_id = %s AND b.post_month = %s
+        GROUP BY b.bill_sid, b.original, b.returned
+    ''', (next_month_first, run_id, month))
+    return {str(r[0]): max(0, int(r[1])) for r in cur.fetchall()}
+
+
 def snap_release(cur, run_id: int, month: str) -> List[Dict[str, Any]]:
     cur.execute('''
         SELECT employee_code, month, category, amount

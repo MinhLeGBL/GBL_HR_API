@@ -363,6 +363,11 @@ class CommissionRepository:
             row['ref_sale_sid'] = str(row['ref_sale_sid']) if row['ref_sale_sid'] is not None else None
             events_by_customer.setdefault(customer_sid, []).append(row)
 
+        # 3.3.0: month-end balances from Account Payable's assigned payments
+        # (lazy import — cross-module rule). None = no AP run: keep the guess.
+        from app.modules.account_payable import AccountPayableService
+        owed_at_month_end = AccountPayableService().owed_at_month_end(year, month)
+
         # Per-customer ledger replay
         result: Dict[str, Dict[str, Any]] = {}
         for customer_sid, events in events_by_customer.items():
@@ -371,6 +376,15 @@ class CommissionRepository:
             for bill_sid, b in bills.items():
                 if b['post_month'] != target_month_str:
                     continue
+                # 3.3.0: what the bill still owed at month-end comes from the
+                # payments assigned in Account Payable (its latest Calculate),
+                # not the REF/oldest-first guess. A bill AP has not seen yet
+                # has nothing assigned: it owes its full charge. Without any
+                # AP run the guess is kept.
+                if owed_at_month_end is not None:
+                    b['remaining'] = min(
+                        int(b['original']),
+                        int(owed_at_month_end.get(bill_sid, b['original'])))
                 if b['remaining'] <= 0:
                     continue
                 sale_total = int(b['sale_total_amt'] or 0)

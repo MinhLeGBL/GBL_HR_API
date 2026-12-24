@@ -745,3 +745,43 @@ class TestFoldReturns:
         assert out['status'] == 'success'
         assert out['bills']['B']['remaining'] == 0
         assert [(r['employee_code'], r['amount']) for r in out['release']] == [('E1', 109_091)]
+
+
+# ----------------------------------------------------------------------
+# 3.8.0 — release matches commission's withholding
+# ----------------------------------------------------------------------
+
+class TestReleaseMatchesWithholding:
+
+    def test_payment_in_the_bills_own_month_releases_nothing(self):
+        # Commission withholds only what is still owed at the end of March,
+        # so the March payment was never withheld; the April one was.
+        ledger = [bill('B', '1', 11 * M, '2026-03-01'),
+                  pay('P1', '2', 5_500_000, '2026-03-20'),
+                  pay('P2', '3', 5_500_000, '2026-04-05')]
+        out = run(ledger, drafts={'P1': [draft('B', 5_500_000)], 'P2': [draft('B', 5_500_000)]},
+                  items=[line('B', 'U', 11 * M)], auto={('B', 'U'): rate()})
+        assert [(r['month'], r['amount']) for r in out['release']] == [('2026-04', 100_000)]
+
+    def test_same_month_rule_applies_to_picked_items_too(self):
+        ledger = [bill('B', '1', 11 * M, '2026-03-01'), pay('P', '2', 11 * M, '2026-03-20')]
+        out = run(ledger, drafts={'P': [draft('B', 11 * M, items=[{'upc': 'U', 'amount_assigned': 11 * M}])]},
+                  items=[line('B', 'U', 11 * M)], auto={('B', 'U'): rate()})
+        assert out['status'] == 'success'
+        assert out['release'] == []
+
+    def test_only_the_charge_share_of_a_split_bill_releases(self):
+        # 2.2M of an 11M sale went on account (the rest paid at the till).
+        # Commission withheld 2.2/11 of the item's 200,000; paying the whole
+        # charge releases exactly that, not all 200,000.
+        ledger = [bill('B', '1', 2_200_000, '2026-03-01'), pay('P', '2', 2_200_000, '2026-04-05')]
+        out = run(ledger, drafts={'P': [draft('B', 2_200_000)]},
+                  items=[line('B', 'U', 11 * M)], auto={('B', 'U'): rate()})
+        assert [(r['month'], r['amount']) for r in out['release']] == [('2026-04', 40_000)]
+
+    def test_held_back_of_a_split_bill_is_its_unpaid_share_of_the_sale(self):
+        ledger = [bill('B', '1', 2_200_000, '2026-12-01')]
+        out = run(ledger, items=[line('B', 'U', 11 * M)], auto={('B', 'U'): rate()})
+        by = {e['employee_code']: e for e in out['employees']}
+        # 11M / 1.1 × 2% × (2.2M owed / 11M sale)
+        assert by['E1']['held_back_commission'] == 40_000

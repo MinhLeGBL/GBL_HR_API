@@ -191,3 +191,14 @@ def test_payment_list_has_the_ledger_scope():
     main = Q.ORACLE_CHARGE_PAYMENTS.split('FROM DOCUMENT d', 1)[1]
     assert 'ADD_MONTHS' not in main
     assert 'active_customers' in main
+
+
+def test_owed_at_month_end_takes_off_only_payments_before_next_month():
+    cur = MagicMock()
+    cur.fetchall.return_value = [('11', 30_000_000), ('12', -5)]
+    out = store.snap_owed_at_month_end(cur, 8, '2026-04', '2026-05-01')
+    sql, params = cur.execute.call_args.args
+    assert "a.kind = 'payment' AND a.applied_date < %s" in sql
+    assert 'b.post_month = %s' in sql
+    assert params == ('2026-05-01', 8, '2026-04')
+    assert out == {'11': 30_000_000, '12': 0}
