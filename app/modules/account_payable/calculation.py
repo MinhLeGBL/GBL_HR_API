@@ -120,6 +120,7 @@ def _row_from_doc(d: Dict[str, Any], charge: int, **extra: Any) -> Dict[str, Any
 
 def fold_returns(
     ledger_rows: List[Dict[str, Any]], ref_docs: List[Dict[str, Any]],
+    kept_returns: Optional[Set[str]] = None,
 ) -> List[Dict[str, Any]]:
     """Rebuild the ledger so returned items leave their bill (user decision
     2026-12-18): a return/exchange doc whose REF_SALE_SID is a bill
@@ -144,8 +145,13 @@ def fold_returns(
     that part (`retail_pro_charge`, `return_credit` = {amount, returns}).
     A payment made only of it ends at charge 0 (the engine skips it).
 
+    3.7.0: a return doc in `kept_returns` (marked by hand as returned after
+    its bill was paid) takes nothing off the bill — the items stay, and
+    whatever the doc put in the account is real money, never stripped.
+
     Returns the new list (customer, then posting order); inputs unchanged.
     """
+    kept = {str(s) for s in (kept_returns or ())}
     rows = [dict(r) for r in ledger_rows]
     by_sid = {str(r['doc_sid']): r for r in rows}
     bills = {sid: r for sid, r in by_sid.items() if int(r.get('charge_amount') or 0) > 0}
@@ -165,7 +171,7 @@ def fold_returns(
         deposit = max(0, -account)
 
         cap = int(bill['charge_amount'])
-        reduction = min(returned, max(0, cap))
+        reduction = 0 if sid in kept else min(returned, max(0, cap))
         if reduction > 0:
             bill.setdefault('retail_pro_charge', cap)
             bill['charge_amount'] = cap - reduction

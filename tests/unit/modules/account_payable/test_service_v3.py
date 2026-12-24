@@ -189,7 +189,7 @@ class TestCalculate:
         repo.get_ref_linked_docs.return_value = [
             {'doc_sid': '31', 'ref_sale_sid': '11', 'return_lines': 1}]
         svc.calculate('boss@x')
-        assert repo.fetch_ledger_events.call_args.kwargs == {'strict': True}
+        assert repo.fetch_ledger_events.call_args.kwargs == {'strict': True, 'kept_returns': set()}
         assert repo.get_ref_linked_docs.call_args.kwargs == {'strict': True}
         calls = repo.get_bill_items.call_args_list
         assert [(c.kwargs['item_type'], c.kwargs['strict']) for c in calls] == [(1, True), (2, True)]
@@ -223,7 +223,7 @@ class TestComputeReleased:
             'revenue_type': 'fashion', 'fp_or_md': 'fp', 'effective_rate': 0.02}}
         # The conflicting 20M row is skipped, the 50M payment releases fully.
         assert svc.compute_released_for_month(2026, 10) == {'E1': {'fashion_fp': 1_000_000}}
-        assert repo.fetch_ledger_events.call_args.kwargs == {'strict': False}
+        assert repo.fetch_ledger_events.call_args.kwargs == {'strict': False, 'kept_returns': set()}
         st['insert_run'].assert_not_called()
 
     def test_failure_returns_empty(self, svc, st):
