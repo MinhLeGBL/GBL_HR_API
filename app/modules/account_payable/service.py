@@ -331,6 +331,24 @@ class AccountPayableService:
             print(f'[WARN] AP compute_released_for_month failed: {e}')
             return {}
 
+    def owed_at_month_end(self, year: int, month: int) -> Optional[Dict[str, int]]:
+        """3.8.0 — for commission's withholding: {bill_sid: amount still owed
+        at the end of the month} for the charge bills raised in that month,
+        from the latest Calculate run and the payments assigned in it. A bill
+        missing from the map had no run yet (nothing assigned): it still owes
+        its full charge. None when there is no run or the read fails."""
+        target = f'{year:04d}-{month:02d}'
+        nxt = f'{year + 1:04d}-01-01' if month == 12 else f'{year:04d}-{month + 1:02d}-01'
+        try:
+            with self._tx() as cur:
+                run = store.latest_run(cur, 'success')
+                if run is None:
+                    return None
+                return store.snap_owed_at_month_end(cur, run['id'], target, nxt)
+        except Exception as e:
+            print(f'[WARN] AP owed_at_month_end failed: {e}')
+            return None
+
     # ------------------------------------------------------------------
     # Overview reads (latest confirmed position)
     # ------------------------------------------------------------------

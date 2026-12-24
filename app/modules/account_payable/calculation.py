@@ -37,13 +37,19 @@ Any one of them sets status 'conflict'; the caller writes nothing.
 
 Release maths (unchanged from CR #66, plus returns)
 ---------------------------------------------------
-Only cash/card payment applications release. Per bill item:
+Only cash/card payment applications release, and only when dated after the
+bill's sale month (3.8.0): commission withholds what a bill still owes at the
+end of its sale month, so a payment inside that month was never withheld.
+The rate is the bill's own (its sale month's, written by commission when that
+month is calculated); a missing rate releases 0 until it is. Per bill item:
     contribution = revenue_basis × effective_rate × factor
 - effective_rate = custom ?? auto (an auto `payable_bill_rates` row is
   required, it carries the category).
 - revenue_basis = revenue_with_vat / 1.1, except hand_carry (with VAT).
   Suitcase (TVL, TIT) pays a flat 500,000 × qty × factor instead.
-- factor, proportional mode = covered / item revenue, where `covered`
+- factor, proportional mode = covered / item revenue × charge share, where
+  charge share = net_charge / the bill's net item revenue (3.8.0: only the
+  part of a sale put on account was withheld), and `covered`
   comes from `item_coverage` (3.6.0): the row spreads over the items still
   outstanding after the bill's priority rows. With no priority row on the
   bill this is amount_applied / net_charge, net_charge = original − returned.
@@ -785,6 +791,16 @@ def calculate(
         )
         coverage.update(zip(idxs, covs))
 
+    # 3.8.0: the charge's share of the bill. Commission withholds only the
+    # part of a sale put on account, so paying the whole charge releases
+    # that share of the items' commission — not all of it.
+    charge_share: Dict[str, float] = {}
+    for sid, b in bills.items():
+        total_net = sum(upc_rev.get(sid, {}).values())
+        net_charge = b['original'] - b['returned']
+        charge_share[sid] = (min(1.0, net_charge / float(total_net))
+                             if total_net > 0 and net_charge > 0 else 0.0)
+
     release: Dict[Tuple[str, str, str], float] = defaultdict(float)
     missing_release_lines = 0
     for a_idx, a in enumerate(applications):
@@ -793,6 +809,10 @@ def calculate(
         b = bills[a['bill_sid']]
         net_charge = b['original'] - b['returned']
         month = (a['date'] or '')[:7]
+        # 3.8.0: commission withholds only what a bill still owes at the end
+        # of its sale month, so a payment inside that month releases nothing.
+        if month and month == b.get('post_month'):
+            continue
         priority = {
             str(r['upc']): int(r.get('amount_assigned') or 0)
             for r in (a.get('items') or [])
@@ -814,7 +834,7 @@ def calculate(
                 covered = coverage.get(a_idx, {}).get(str(line.get('upc')), 0.0)
                 if covered <= 0:
                     continue
-                factor = covered / float(rev_upc)
+                factor = covered / float(rev_upc) * charge_share[a['bill_sid']]
                 revenue, qty = line['net_revenue'], line['net_qty']
             rated = item_rate(a['bill_sid'], line, auto_rates, custom_rates)
             if rated is None:
@@ -838,8 +858,9 @@ def calculate(
             continue
         lines = items_by_bill.get(sid, [])
         total_net = sum(max(0, ln['net_revenue']) for ln in lines)
-        net_charge = b['original'] - b['returned']
-        unpaid_fraction = (b['remaining'] / float(net_charge)) if net_charge > 0 else 0.0
+        # 3.8.0: held back = commission x what is still owed / the bill's
+        # net revenue (was / the charge, which over-held split-tender bills).
+        unpaid_fraction = min(1.0, b['remaining'] / float(total_net)) if total_net > 0 else 0.0
         per_emp: Dict[str, Dict[str, Any]] = {}
         for ln in lines:
             emp = ln.get('employee_code')
