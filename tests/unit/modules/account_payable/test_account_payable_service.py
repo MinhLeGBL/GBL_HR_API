@@ -30,7 +30,7 @@ class TestInitDatabase:
         # + payable_bill_voids (1) + 1 index (CR #68) = 13 execute calls
         # + v3.0.0: change log, calc runs and 7 snapshot tables (13 DDL) = 26
         # + v3.3.0: snapshot bills gain the return columns (1) = 27
-        assert mock_cursor.execute.call_count == 27
+        assert mock_cursor.execute.call_count == 28  # 3.7.0: + payable_return_overrides
         mock_conn.commit.assert_called_once()
 
         # Spot-check that every target table and key column appears in the executed SQL.
