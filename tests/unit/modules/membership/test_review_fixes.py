@@ -6,7 +6,8 @@ Fixes from the PR #95 review (membership 1.0.0, 2026-12-25):
   3. A sent email whose recording failed is finished later, not left claimed.
   4. A finding the system closed comes back when the condition returns; a
      rejected-and-closed upgrade no longer hides the customer's review.
-  5. A review-date move and an upgrade cannot both be queued for one customer.
+  5. One item per customer in the Send to IT pile: a review move updates what
+     waits to be sent, and a waiting item is not also in the alert list.
   6. The strongest active exception applies, not the newest.
 """
 import json
@@ -229,31 +230,52 @@ class TestFindingsReturn:
         assert "resolution = 'rejected'" in _sqls(cur)[0]
 
 
-# ------------------------------------------------ 5. one Valid from per email
-class TestReviewMoveVsUpgrade:
+# --------------------------------------- 5. one item per customer in the pile
+class TestOneItemPerCustomer:
+    """User, 2026-12-25: a review move updates what is waiting to be sent, and
+    nothing waiting to be sent also shows in the alert list."""
 
-    def _customer(self, svc):
-        svc.repo.get_customer.return_value = {'customer_sid': 7, 'tier': 'GOLD',
-                                              'valid_from_raw': '2026-03-01'}
+    def test_active_list_leaves_out_what_waits_to_be_sent(self, svc):
+        svc.repo.list_alerts.return_value = []
+        svc.list_alerts('active')
+        assert svc.repo.list_alerts.call_args[0][0] == ['open', 'waiting']
+        svc.list_alerts('queued')
+        assert svc.repo.list_alerts.call_args[0][0] == ['approved', 'rejected']
 
-    def test_move_refused_while_an_upgrade_is_pending(self, svc):
-        self._customer(svc)
-        svc.repo.list_alerts.side_effect = lambda statuses, kind=None, customer_sid=None: (
-            [{'id': 3}] if kind == 'UPGRADE' else [])
-        out = svc.set_review_date(7, {'review_date': '2027-06-01'}, 'u', TODAY)
-        assert out['code'] == 'UPGRADE_PENDING'
-        svc.repo.create_review_move.assert_not_called()
+    def test_upgrade_with_a_moved_review_sends_the_new_valid_from(self, svc):
+        svc.repo.list_queue.return_value = [{
+            'id': 60, 'customer_sid': 7, 'kind': 'UPGRADE', 'status': 'approved', 'current_tier': 'GOLD',
+            'target_tier': 'DIAMOND', 'tier_now': 'GOLD', 'valid_from_raw': '2026-03-01', 'cust_code': '7',
+            'name': 'C', 'phone': None, 'approval_required': False, 'decided_by': 'u',
+            'status_note': 'Review moved to 2027-06-01', 'new_valid_from': date(2026, 6, 1)}]
+        item = svc._queue_items(TODAY)[0]
+        assert (item['section'], item['new_valid_from']) == ('upgrade', '2026-06-01')
 
-    def test_upgrade_decision_skipped_while_a_move_is_queued(self, svc):
-        svc.repo.list_alerts.return_value = [{'customer_sid': 7}]      # queued REVIEW_MOVED
-        svc.repo.get_alerts.return_value = [
-            {'id': 1, 'customer_sid': 7, 'kind': 'UPGRADE', 'status': 'open'},
-            {'id': 2, 'customer_sid': 8, 'kind': 'UPGRADE', 'status': 'open'}]
-        svc.repo.record_decisions.return_value = 1
-        out = svc.decide([1, 2], 'approve', None, 'u', TODAY)
-        assert out == {'success': True, 'updated': 1, 'skipped': 1, 'blocked_by_review_move': 1}
-        assert svc.repo.record_decisions.call_args[0][0] == [{'id': 2, 'status': 'approved'}]
-        assert svc.repo.list_alerts.call_args == ((['approved'],), {'kind': 'REVIEW_MOVED'})
+    def test_plain_upgrade_still_starts_on_the_send_date(self, svc):
+        svc.repo.list_queue.return_value = [{
+            'id': 61, 'customer_sid': 8, 'kind': 'UPGRADE', 'status': 'approved', 'current_tier': None,
+            'target_tier': 'GOLD', 'tier_now': None, 'valid_from_raw': None, 'cust_code': '8', 'name': 'D',
+            'phone': None, 'approval_required': False, 'decided_by': 'u', 'status_note': None,
+            'new_valid_from': None}]
+        assert svc._queue_items(TODAY)[0]['new_valid_from'] == TODAY.isoformat()
+
+    @patch(PG)
+    def test_no_alert_raised_beside_a_queued_move(self, mock_pg):
+        move_fp = 'REVIEW_MOVED:2027-06-01:2026122510'
+        conn, cur = _conn(fetchall=[(50, 7, move_fp, 'approved', 'GOLD', None)])
+        mock_pg.return_value = conn
+        f = {'customer_sid': 7, 'fingerprint': 'UPGRADE:DIAMOND:GOLD:2026-03-01', 'kind': 'UPGRADE',
+             'current_tier': 'GOLD', 'target_tier': 'DIAMOND', 'approval_required': False, 'evidence': {}}
+        out = MembershipRepository().apply_findings([f], {}, TODAY)
+        assert out['created'] == 0 and not any('INSERT' in s for s in _sqls(cur))
+
+    @patch(PG)
+    def test_others_are_still_raised(self, mock_pg):
+        conn, cur = _conn(fetchall=[(50, 7, 'REVIEW_MOVED:2027-06-01:x', 'approved', 'GOLD', None)])
+        mock_pg.return_value = conn
+        f = {'customer_sid': 8, 'fingerprint': 'UPGRADE:GOLD:-:-', 'kind': 'UPGRADE',
+             'current_tier': None, 'target_tier': 'GOLD', 'approval_required': False, 'evidence': {}}
+        assert MembershipRepository().apply_findings([f], {}, TODAY)['created'] == 1
 
 
 # ----------------------------------------------------- 6. strongest exception

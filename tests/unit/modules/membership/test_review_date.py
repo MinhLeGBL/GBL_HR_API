@@ -53,7 +53,7 @@ def svc():
     s.repo.fetch_bills.return_value = {}
     s.repo.list_exceptions.return_value = []
     s.repo.list_undated_events.return_value = []
-    s.repo.create_review_move.return_value = 50
+    s.repo.move_review.return_value = (50, None)
     s.repo.apply_findings.return_value = {'created': 1, 'resolved': 0, 'refreshed': 0}
     return s
 
@@ -70,10 +70,10 @@ class TestSetReviewDate:
 
     def test_queues_the_move_for_it(self, svc):
         out = svc.set_review_date(7, {'review_date': '2027-03-01', 'note': ' CEO '}, 'u@x', TODAY)
-        assert out == {'success': True, 'alert_id': 50, 'review_date': '2027-03-01',
+        assert out == {'success': True, 'alert_id': 50, 'updated': None, 'review_date': '2027-03-01',
                        'previous_review_date': '2026-12-01', 'valid_from': '2025-12-01',
                        'new_valid_from': '2026-03-01'}
-        sid, tier, new_vf, evidence, note, user = svc.repo.create_review_move.call_args[0]
+        sid, tier, new_vf, evidence, note, user = svc.repo.move_review.call_args[0]
         assert (sid, tier, new_vf, note, user) == (7, 'GOLD', date(2026, 3, 1), 'CEO', 'u@x')
         assert evidence['review_date'] == '2027-03-01'
         # Nothing takes effect yet: no re-check before IT is told.
@@ -94,7 +94,7 @@ class TestSetReviewDate:
     def test_rejects_bad_dates(self, svc, body, msg):
         out = svc.set_review_date(7, body, 'u', TODAY)
         assert out['success'] is False and msg in out['error']
-        svc.repo.create_review_move.assert_not_called()
+        svc.repo.move_review.assert_not_called()
 
     def test_same_date_is_refused(self, svc):
         svc.repo.get_customer.return_value = _gold('01-Jan-26')
@@ -110,9 +110,14 @@ class TestSetReviewDate:
         assert 'already emailed' in svc.set_review_date(7, {'review_date': '2027-06-01'}, 'u', TODAY)['error']
         svc.repo.list_alerts.assert_any_call(['waiting'], customer_sid=7)
 
-    def test_one_move_at_a_time(self, svc):
-        svc.repo.create_review_move.return_value = None
-        assert 'already waiting' in svc.set_review_date(7, {'review_date': '2027-06-01'}, 'u', TODAY)['error']
+    def test_a_second_move_updates_the_first(self, svc):
+        svc.repo.move_review.return_value = (50, 'review')
+        out = svc.set_review_date(7, {'review_date': '2027-06-01'}, 'u', TODAY)
+        assert out['success'] is True and (out['alert_id'], out['updated']) == (50, 'review')
+
+    def test_refused_only_while_its_email_is_being_sent(self, svc):
+        svc.repo.move_review.return_value = (None, None)
+        assert 'being sent right now' in svc.set_review_date(7, {'review_date': '2027-06-01'}, 'u', TODAY)['error']
 
     def test_unknown_customer(self, svc):
         svc.repo.get_customer.return_value = None
@@ -173,25 +178,48 @@ class TestEmailBuilder:
 class TestRepository:
 
     @patch(PG)
-    def test_create_queues_and_closes_open_alerts(self, mock_pg):
-        conn, cur = _conn(fetchone=[None, (50,)])
+    def test_new_move_queues_and_closes_unsent_alerts(self, mock_pg):
+        conn, cur = _conn()
+        cur.fetchone.side_effect = [None, (50,)]
         mock_pg.return_value = conn
         ev = {'review_date': '2027-03-01'}
-        assert MembershipRepository().create_review_move(7, 'GOLD', date(2026, 3, 1), ev, 'CEO', 'u') == 50
+        assert MembershipRepository().move_review(7, 'GOLD', date(2026, 3, 1), ev, 'CEO', 'u') == (50, None)
         calls = cur.execute.call_args_list
         insert = next(c for c in calls if 'INSERT INTO membership_alerts' in c[0][0])
         assert insert[0][1][1] == 'REVIEW_MOVED' and json.loads(insert[0][1][4]) == ev
         close = calls[-1]
         assert "resolution = 'review_moved'" in close[0][0] and 'it_email_id IS NULL' in close[0][0]
-        assert close[0][1][0] == 50 and close[0][1][3] == ['DOWNGRADE', 'RENEW', 'AT_RISK']
+        assert close[0][1][0] == 50 and close[0][1][3] == ['DOWNGRADE', 'RENEW', 'AT_RISK', 'UPGRADE']
         conn.commit.assert_called_once()
 
     @patch(PG)
-    def test_create_refuses_a_second_move(self, mock_pg):
-        conn, cur = _conn(fetchone=(1,))
+    def test_a_queued_move_is_updated_in_place(self, mock_pg):
+        conn, cur = _conn(fetchone=(50, 'REVIEW_MOVED', None))
         mock_pg.return_value = conn
-        assert MembershipRepository().create_review_move(7, 'GOLD', date(2026, 3, 1),
-                                                         {'review_date': 'x'}, None, 'u') is None
+        ev = {'review_date': '2027-06-01'}
+        assert MembershipRepository().move_review(7, 'GOLD', date(2026, 6, 1), ev, 'CEO', 'u') == (50, 'review')
+        sql, params = cur.execute.call_args_list[-1][0]
+        assert sql.strip().startswith('UPDATE membership_alerts') and 'evidence = %s' in sql
+        assert json.loads(params[0]) == ev and params[1] == date(2026, 6, 1) and params[-1] == 50
+        assert not any('INSERT' in c[0][0] for c in cur.execute.call_args_list)
+
+    @patch(PG)
+    def test_an_approved_upgrade_takes_the_new_valid_from(self, mock_pg):
+        conn, cur = _conn(fetchone=(60, 'UPGRADE', None))
+        mock_pg.return_value = conn
+        out = MembershipRepository().move_review(7, 'GOLD', date(2026, 6, 1),
+                                                 {'review_date': '2027-06-01'}, None, 'u')
+        assert out == (60, 'upgrade')
+        sql, params = cur.execute.call_args_list[-1][0]
+        assert 'new_valid_from = %s' in sql and params[0] == date(2026, 6, 1)
+        assert params[1] == 'Review moved to 2027-06-01' and params[-1] == 60
+
+    @patch(PG)
+    def test_refused_while_in_an_email_being_sent(self, mock_pg):
+        conn, cur = _conn(fetchone=(50, 'REVIEW_MOVED', 77))
+        mock_pg.return_value = conn
+        assert MembershipRepository().move_review(7, 'GOLD', date(2026, 3, 1),
+                                                  {'review_date': 'x'}, None, 'u') == (None, None)
         conn.rollback.assert_called_once()
 
     @patch(PG)

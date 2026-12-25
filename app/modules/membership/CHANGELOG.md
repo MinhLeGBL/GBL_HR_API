@@ -307,10 +307,25 @@ Customer IDs go out as strings, because they exceed JavaScript's safe integers.
   found was rejected with nothing to move (no tier, or first year), the check
   runs again without it (`evaluate_customer(skip_upgrade=True)`), so the year
   still gets its RENEW/DOWNGRADE.
-- **One Valid from per customer per email.** Moving a review date is refused
-  (`UPGRADE_PENDING`, 409) while an upgrade for that customer is open, approved
-  or rejected. Approving or rejecting an upgrade is skipped while a review move
-  for that customer is queued (`blocked_by_review_move` in the result).
+- **One item per customer, in one place** (user). A customer waiting in
+  Ready to send is not also listed under Active, and gets one Valid from per
+  email:
+  - The `active` status group is now `open` + `waiting`; `approved`/`rejected`
+    are only in `queued` (Ready to send).
+  - Moving the review date again while a move is queued **updates that move**
+    (date, Valid from, note) instead of adding a second one
+    (`repository.move_review`, under the customer's advisory lock).
+  - Moving the review date of a customer whose upgrade is approved and unsent
+    **updates the upgrade's Valid from** (`new_valid_from`, used by the IT
+    email instead of today). Undoing the approval clears it.
+  - Otherwise a new `REVIEW_MOVED` is queued and the customer's unsent
+    DOWNGRADE / RENEW / AT_RISK / **UPGRADE** alerts close (`review_moved`);
+    Undo on the move reopens them.
+  - The nightly check raises nothing new for a customer with a queued move
+    (`apply_findings` skips them unless the alert is already live).
+  - Refused only while that item is in an IT email being sent right now.
+  - `PUT /customers/<sid>/review-date` returns `alert_id` and `updated`
+    (`'review'`, `'upgrade'` or `null` for a new move).
 - **The strongest exception applies** (`rules.strongest_exception`): a newer
   Gold exception no longer hides an older, still-valid Diamond one. This holds
   in the nightly check, the customer dialog and the one-customer re-check.

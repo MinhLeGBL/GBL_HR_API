@@ -17,7 +17,7 @@ PostgreSQL (owned by this module):
 """
 import json
 from datetime import date, datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from app.core.database import get_oracle_connection, get_postgres_connection
 from .queries import MembershipQueries
@@ -471,7 +471,14 @@ class MembershipRepository:
             existing = {(int(sid), fp): (aid, status, cur_tier, resolution)
                         for aid, sid, fp, status, cur_tier, resolution in cur.fetchall()}
             created = resolved = refreshed = reopened = 0
+            # A customer with a moved review date waiting to be sent has that one
+            # item in the pile; their findings wait for the re-check after the
+            # email (user, 2026-12-25: never in the alert list and the pile both).
+            moving = {sid for (sid, fp), (_a, status, _t, _r) in existing.items()
+                      if fp.startswith(f'{REVIEW_MOVED}:') and status == 'approved'}
             for key, f in found.items():
+                if key[0] in moving and not (key in existing and existing[key][1] in _LIVE_STATUSES):
+                    continue        # no new or reopened alert beside the queued move
                 auto = f['kind'] in AUTO_APPROVED_KINDS
                 if key in existing:
                     aid, status, _, resolution = existing[key]
@@ -881,50 +888,76 @@ class MembershipRepository:
         finally:
             conn.close()
 
-    def create_review_move(self, customer_sid: int, tier: str, new_valid_from: date,
-                           evidence: Dict[str, Any], note: Optional[str], user: str) -> Optional[int]:
+    def move_review(self, customer_sid: int, tier: str, new_valid_from: date,
+                    evidence: Dict[str, Any], note: Optional[str], user: str
+                    ) -> Tuple[Optional[int], Optional[str]]:
         """
-        Queue a moved review date for the next IT email, in one transaction:
-        a REVIEW_MOVED alert, APPROVED by ``user``, and the customer's live
-        DOWNGRADE / RENEW / AT_RISK alerts that have not been emailed closed as
-        'review_moved' (linked by ``superseded_by_alert`` so an undo can bring
-        them back). Returns the new alert id, or None when a move for this
-        customer is already waiting to be sent.
+        Put a moved review date in the Send to IT pile, keeping ONE item per
+        customer there (user, 2026-12-25). In one transaction:
+          * a move already waiting to be sent is updated   -> (its id, 'review');
+          * else an approved upgrade waiting to be sent takes the new Valid
+            from (it stays an upgrade)                      -> (its id, 'upgrade');
+          * else a REVIEW_MOVED alert is queued, APPROVED by ``user``, and the
+            customer's unsent REVIEW_SUPERSEDES alerts close as 'review_moved'
+            (linked by ``superseded_by_alert`` so an undo brings them back)
+                                                            -> (new id, None).
+        (None, None) when that item is in an email being sent right now.
         """
+        moved_note = f"Review moved to {evidence['review_date']}" + (f': {note}' if note else '')
         conn = get_postgres_connection()
         try:
             cur = conn.cursor()
             cur.execute('SELECT pg_advisory_xact_lock(%s)', (_SYNC_LOCK_KEY + 1,))
             cur.execute("""
-                SELECT 1 FROM membership_alerts
-                WHERE customer_sid = %s AND kind = %s AND status = 'approved'
-            """, (customer_sid, REVIEW_MOVED))
-            if cur.fetchone():
+                SELECT id, kind, it_email_id FROM membership_alerts
+                WHERE customer_sid = %s AND status = 'approved' AND kind IN (%s, 'UPGRADE')
+                ORDER BY (kind = %s) DESC, id DESC
+                LIMIT 1
+            """, (customer_sid, REVIEW_MOVED, REVIEW_MOVED))
+            pending = cur.fetchone()
+            if pending and pending[2] is not None:
                 conn.rollback()
                 cur.close()
-                return None
-            cur.execute("""
-                INSERT INTO membership_alerts
-                    (customer_sid, kind, current_tier, target_tier, approval_required, evidence,
-                     fingerprint, status, status_note, decided_by, decided_at, new_valid_from,
-                     updated_by)
-                VALUES (%s, %s, %s, %s, FALSE, %s,
-                        %s || ':' || %s || ':' || to_char(clock_timestamp(), 'YYYYMMDDHH24MISSUS'),
-                        'approved', %s, %s, NOW(), %s, %s)
-                RETURNING id
-            """, (customer_sid, REVIEW_MOVED, tier, tier, json.dumps(evidence), REVIEW_MOVED,
-                  evidence['review_date'], note, user, new_valid_from, user))
-            new_id = cur.fetchone()[0]
-            cur.execute("""
-                UPDATE membership_alerts
-                SET status = 'resolved', resolution = 'review_moved', resolved_at = NOW(),
-                    superseded_by_alert = %s, updated_by = %s, updated_at = NOW()
-                WHERE customer_sid = %s AND kind = ANY(%s)
-                  AND status IN ('open', 'approved', 'rejected') AND it_email_id IS NULL
-            """, (new_id, user, customer_sid, list(REVIEW_SUPERSEDES)))
+                return None, None
+            if pending and pending[1] == REVIEW_MOVED:
+                cur.execute("""
+                    UPDATE membership_alerts
+                    SET evidence = %s, new_valid_from = %s, status_note = %s,
+                        decided_by = %s, decided_at = NOW(), updated_by = %s, updated_at = NOW()
+                    WHERE id = %s
+                """, (json.dumps(evidence), new_valid_from, note, user, user, pending[0]))
+                result = (pending[0], 'review')
+            elif pending:
+                cur.execute("""
+                    UPDATE membership_alerts
+                    SET new_valid_from = %s, status_note = %s, updated_by = %s, updated_at = NOW()
+                    WHERE id = %s
+                """, (new_valid_from, moved_note, user, pending[0]))
+                result = (pending[0], 'upgrade')
+            else:
+                cur.execute("""
+                    INSERT INTO membership_alerts
+                        (customer_sid, kind, current_tier, target_tier, approval_required, evidence,
+                         fingerprint, status, status_note, decided_by, decided_at, new_valid_from,
+                         updated_by)
+                    VALUES (%s, %s, %s, %s, FALSE, %s,
+                            %s || ':' || %s || ':' || to_char(clock_timestamp(), 'YYYYMMDDHH24MISSUS'),
+                            'approved', %s, %s, NOW(), %s, %s)
+                    RETURNING id
+                """, (customer_sid, REVIEW_MOVED, tier, tier, json.dumps(evidence), REVIEW_MOVED,
+                      evidence['review_date'], note, user, new_valid_from, user))
+                new_id = cur.fetchone()[0]
+                cur.execute("""
+                    UPDATE membership_alerts
+                    SET status = 'resolved', resolution = 'review_moved', resolved_at = NOW(),
+                        superseded_by_alert = %s, updated_by = %s, updated_at = NOW()
+                    WHERE customer_sid = %s AND kind = ANY(%s)
+                      AND status IN ('open', 'approved', 'rejected') AND it_email_id IS NULL
+                """, (new_id, user, customer_sid, list(REVIEW_SUPERSEDES)))
+                result = (new_id, None)
             conn.commit()
             cur.close()
-            return new_id
+            return result
         except Exception:
             conn.rollback()
             raise

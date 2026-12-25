@@ -87,7 +87,11 @@ AUTO_APPROVED_KINDS = ('RENEW', 'MISSING_VALID_FROM')
 # effect once sent. Saving it closes the customer's open DOWNGRADE / RENEW /
 # AT_RISK alerts for now; undoing it brings them back.
 REVIEW_MOVED = 'REVIEW_MOVED'
-REVIEW_SUPERSEDES = ('DOWNGRADE', 'RENEW', 'AT_RISK')
+# A moved review date replaces these, when not yet emailed, so a customer has
+# one item in the Send to IT pile and none left in the alert list (user,
+# 2026-12-25). An APPROVED upgrade is not replaced: the move updates its
+# Valid from instead (service.set_review_date).
+REVIEW_SUPERSEDES = ('DOWNGRADE', 'RENEW', 'AT_RISK', 'UPGRADE')
 
 DEFAULT_SETTINGS: Dict[str, Any] = {
     'usd_vnd_rate': 26080,          # Vietcombank USD sell rate, 2026-12-25

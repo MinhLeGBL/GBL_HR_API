@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo
 from app.core.database import get_postgres_connection
 from . import it_email
 from .repository import QUEUED_STATUSES, SETTING_KEYS, MembershipRepository
-from .rules import (DECISION_KINDS, DEFAULT_SETTINGS, REVIEW_MOVED, VIP_TIERS, add_one_year, tier_progress,
+from .rules import (DECISION_KINDS, DEFAULT_SETTINGS, VIP_TIERS, add_one_year, tier_progress,
                     evaluate_customer, fingerprint, latest_anniversary, minus_one_year,
                     strongest_exception,
                     qualified_tier, roll_valid_from, spend_window, thresholds_vnd,
@@ -30,7 +30,9 @@ MIN_YEAR = 2023
 KNOWN_TIERS = ('MEMBER', 'GOLD', 'DIAMOND', 'STAFF')
 ALERT_STATUSES = ('open', 'approved', 'rejected', 'waiting', 'dismissed', 'resolved')
 # The status filters the page offers on top of the plain statuses.
-STATUS_GROUPS = {'active': ['open', 'approved', 'rejected', 'waiting'],
+# 'active' leaves out what is decided and waiting to be sent: those show only
+# under 'queued' (Ready to send), never in both (user, 2026-12-25).
+STATUS_GROUPS = {'active': ['open', 'waiting'],
                  'queued': list(QUEUED_STATUSES)}
 MAX_IT_RECIPIENTS = 20
 # A moved review date must be after today and at most this far ahead (a typo guard).
@@ -344,15 +346,9 @@ class MembershipService:
         if decision == 'reject' and not note:
             return {'success': False, 'error': 'A reason is required to reject'}
         overrides = self.repo.valid_from_overrides()
-        # A queued review move already tells IT a Valid from for that customer.
-        moving = {int(m['customer_sid']) for m in self.repo.list_alerts(['approved'], kind=REVIEW_MOVED)}
         decisions = []
-        blocked = 0
         for a in self.repo.get_alerts(ids):
             if a['status'] != 'open' or a['kind'] not in DECISION_KINDS:
-                continue
-            if a['kind'] == 'UPGRADE' and int(a['customer_sid']) in moving:
-                blocked += 1
                 continue
             if decision == 'approve':
                 decisions.append({'id': a['id'], 'status': 'approved'})
@@ -366,10 +362,7 @@ class MembershipService:
             else:
                 decisions.append({'id': a['id'], 'status': 'rejected', 'new_valid_from': new_vf})
         n = self.repo.record_decisions(decisions, note, user) if decisions else 0
-        out = {'success': True, 'updated': n, 'skipped': len(ids) - n}
-        if blocked:
-            out['blocked_by_review_move'] = blocked
-        return out
+        return {'success': True, 'updated': n, 'skipped': len(ids) - n}
 
     # ------------------------------------------------------------------
     # The IT email
@@ -390,7 +383,9 @@ class MembershipService:
                 # (a renewal that waited past another anniversary moves to it).
                 new_vf = latest_anniversary(vf, today) if vf else None
             elif section == 'upgrade':
-                new_vf = today          # a new card starts the day IT is asked
+                # A new card starts the day IT is asked, unless the user moved
+                # the review date while the upgrade waited to be sent.
+                new_vf = a.get('new_valid_from') or today
             items.append({
                 'alert_id': a['id'], 'customer_sid': str(sid), 'section': section,
                 'review_date': (a.get('evidence') or {}).get('review_date') if section == 'review' else None,
@@ -617,8 +612,14 @@ class MembershipService:
         """
         Move a Gold/Diamond customer's review date to a later day (user,
         2026-12-25). It goes to the Send to IT pile first: IT must set Valid
-        from = new review date - 1 year in Retail Pro. The customer's open
-        DOWNGRADE / RENEW / AT_RISK alerts close for now (undo brings them back).
+        from = new review date - 1 year in Retail Pro. A customer has ONE item
+        in that pile (user, 2026-12-25):
+          * a move already waiting to be sent is updated to the new date;
+          * an approved upgrade waiting to be sent keeps the upgrade and takes
+            the new Valid from;
+          * otherwise a REVIEW_MOVED item is queued, and the customer's unsent
+            DOWNGRADE / RENEW / AT_RISK / UPGRADE alerts close for now (undo
+            brings them back).
         Once the email is sent the tool holds the new Valid from and re-checks
         the customer, raising AT_RISK if the new review is near and spend short.
         """
@@ -641,22 +642,18 @@ class MembershipService:
         previous = add_one_year(vf)
         if new_review == previous:
             return {'success': False, 'error': 'That is already the review date'}
-        if self.repo.list_alerts(['open', 'approved', 'rejected'], kind='UPGRADE', customer_sid=customer_sid):
-            return {'success': False, 'code': 'UPGRADE_PENDING',
-                    'error': 'This customer has an upgrade to decide or send. Handle it first: '
-                             'one IT email must not both upgrade them and move their review date.'}
         if self.repo.list_alerts(['waiting'], customer_sid=customer_sid):
             return {'success': False, 'error': 'A change for this customer was already emailed to IT. '
                                                'Wait for it to show in Retail Pro, then move the review date.'}
         new_vf = minus_one_year(new_review)
         evidence = {'review_date': new_review.isoformat(), 'previous_review_date': previous.isoformat(),
                     'valid_from': vf.isoformat(), 'new_valid_from': new_vf.isoformat()}
-        alert_id = self.repo.create_review_move(customer_sid, cust['tier'], new_vf, evidence,
-                                                (payload.get('note') or '').strip() or None, user)
+        note = (payload.get('note') or '').strip() or None
+        alert_id, updated = self.repo.move_review(customer_sid, cust['tier'], new_vf, evidence, note, user)
         if alert_id is None:
-            return {'success': False, 'error': 'A review date move for this customer is already waiting to be '
-                                               'sent to IT. Undo it on the Alerts tab first.'}
-        return {'success': True, 'alert_id': alert_id, **evidence}
+            return {'success': False, 'error': 'This customer is in an IT email being sent right now. '
+                                               'Try again in a moment.'}
+        return {'success': True, 'alert_id': alert_id, 'updated': updated, **evidence}
 
     def evaluate_one(self, customer_sid: int, today: Optional[date] = None) -> Dict[str, Any]:
         """The policy check for ONE customer, reconciling only that customer's alerts."""

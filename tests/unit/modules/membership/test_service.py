@@ -144,7 +144,7 @@ class TestStatus:
 class TestAlerts:
 
     @pytest.mark.parametrize('group,statuses', [
-        ('active', ['open', 'approved', 'rejected', 'waiting']),
+        ('active', ['open', 'waiting']),          # decided-but-unsent show only under queued
         ('queued', ['approved', 'rejected']),
         ('waiting', ['waiting']),
     ])
