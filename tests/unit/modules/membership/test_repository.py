@@ -226,7 +226,7 @@ class TestApplyFindings:
         conn, cur = _conn(fetchall=[])
         mock_pg.return_value = conn
         out = MembershipRepository().apply_findings([self._finding()], {}, date(2026, 12, 25))
-        assert out == {'created': 1, 'resolved': 0, 'refreshed': 0}
+        assert out == {'created': 1, 'resolved': 0, 'refreshed': 0, 'reopened': 0}
         insert = next(c for c in cur.execute.call_args_list if 'INSERT INTO membership_alerts' in c[0][0])
         assert insert[0][1][5] == json.dumps({'cumulative': 1})
         conn.commit.assert_called_once()
@@ -234,12 +234,12 @@ class TestApplyFindings:
     @patch(PG)
     def test_refreshes_open_and_never_reraises_dismissed(self, mock_pg):
         fp_a, fp_b = 'DOWNGRADE:MEMBER:GOLD:01-Dec-25', 'RENEW:GOLD:GOLD:01-Nov-25'
-        conn, cur = _conn(fetchall=[(10, 1, fp_a, 'waiting', 'GOLD'),
-                                    (11, 2, fp_b, 'dismissed', 'GOLD')])
+        conn, cur = _conn(fetchall=[(10, 1, fp_a, 'waiting', 'GOLD', None),
+                                    (11, 2, fp_b, 'dismissed', 'GOLD', None)])
         mock_pg.return_value = conn
         out = MembershipRepository().apply_findings(
             [self._finding(1, fp_a), self._finding(2, fp_b)], {}, date(2026, 12, 25))
-        assert out == {'created': 0, 'resolved': 0, 'refreshed': 1}
+        assert out == {'created': 0, 'resolved': 0, 'refreshed': 1, 'reopened': 0}
         assert not any('INSERT INTO membership_alerts' in s for s in _sqls(cur))
 
     @pytest.mark.parametrize('now,resolution', [
@@ -249,7 +249,7 @@ class TestApplyFindings:
     ])
     @patch(PG)
     def test_resolves_alert_no_longer_found(self, mock_pg, now, resolution):
-        conn, cur = _conn(fetchall=[(10, 1, 'DOWNGRADE:MEMBER:GOLD:01-Dec-25', 'open', 'GOLD')])
+        conn, cur = _conn(fetchall=[(10, 1, 'DOWNGRADE:MEMBER:GOLD:01-Dec-25', 'open', 'GOLD', None)])
         mock_pg.return_value = conn
         out = MembershipRepository().apply_findings([], {1: now}, date(2026, 12, 25))
         assert out['resolved'] == 1
@@ -257,7 +257,7 @@ class TestApplyFindings:
 
     @patch(PG)
     def test_corrected_undated_change_resolves_as_date_set(self, mock_pg):
-        conn, cur = _conn(fetchall=[(10, 1, 'UNDATED_CHANGE:GOLD:GOLD:01-Apr-24:77', 'open', 'GOLD')])
+        conn, cur = _conn(fetchall=[(10, 1, 'UNDATED_CHANGE:GOLD:GOLD:01-Apr-24:77', 'open', 'GOLD', None)])
         mock_pg.return_value = conn
         MembershipRepository().apply_findings([], {1: {'tier': 'GOLD', 'valid_from_raw': '01-Apr-24'}},
                                               date(2026, 12, 25))
@@ -265,7 +265,7 @@ class TestApplyFindings:
 
     @patch(PG)
     def test_already_closed_alert_is_left_alone(self, mock_pg):
-        conn, cur = _conn(fetchall=[(10, 1, 'DOWNGRADE:MEMBER:GOLD:01-Dec-25', 'resolved', 'GOLD')])
+        conn, cur = _conn(fetchall=[(10, 1, 'DOWNGRADE:MEMBER:GOLD:01-Dec-25', 'resolved', 'GOLD', None)])
         mock_pg.return_value = conn
         assert MembershipRepository().apply_findings([], {}, date(2026, 12, 25))['resolved'] == 0
 

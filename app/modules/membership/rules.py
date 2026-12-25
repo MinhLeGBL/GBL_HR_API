@@ -250,6 +250,13 @@ def tier_progress(evidence: Optional[Dict[str, Any]], tier: Optional[str],
     }
 
 
+def strongest_exception(exceptions: Iterable[Dict[str, Any]], today: date) -> Optional[Dict[str, Any]]:
+    """The active exception with the highest tier: a newer Gold exception must
+    not hide an older Diamond one that is still valid."""
+    active = [e for e in exceptions if exception_covers(e, e.get('tier'), today)]
+    return max(active, key=lambda e: _rank(e.get('tier')), default=None)
+
+
 def exception_covers(exception: Optional[Dict[str, Any]], tier: Optional[str], today: date) -> bool:
     """An active exception at or above ``tier`` lets the customer hold it without qualifying."""
     if not exception or exception.get('revoked_at'):
@@ -264,7 +271,8 @@ def evaluate_customer(customer: Dict[str, Any],
                       bills: List[Dict[str, Any]],
                       settings: Dict[str, Any],
                       today: date,
-                      exception: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
+                      exception: Optional[Dict[str, Any]] = None,
+                      skip_upgrade: bool = False) -> List[Dict[str, Any]]:
     """
     Policy findings for one customer.
 
@@ -275,7 +283,11 @@ def evaluate_customer(customer: Dict[str, Any],
         bills: [{bill_date, amount, doc_no, store_code}] — amount net of returns.
         settings: thresholds + rate (see DEFAULT_SETTINGS).
         today: evaluation date.
-        exception: the customer's active exception, if any.
+        exception: the customer's strongest active exception, if any
+            (``strongest_exception``).
+        skip_upgrade: the upgrade this would raise was already rejected and
+            closed (no Valid from to move); the review checks then run as if
+            there were no upgrade, so the year still gets a RENEW/DOWNGRADE.
 
     Returns:
         [{kind, current_tier, target_tier, approval_required, evidence}]
@@ -310,7 +322,7 @@ def evaluate_customer(customer: Dict[str, Any],
         n_tier, n_route = qualified_tier(nxt, th)
         if _rank(n_tier) > _rank(up_tier):
             up_stats, up_tier, up_route = nxt, n_tier, n_route
-    upgrading = up_tier is not None and _rank(up_tier) > _rank(tier)
+    upgrading = up_tier is not None and _rank(up_tier) > _rank(tier) and not skip_upgrade
     if upgrading:
         findings.append(finding('UPGRADE', up_tier, approval=(up_route == 'cumulative'),
                                 st=up_stats, route=up_route))

@@ -41,6 +41,9 @@ _ALERT_COLUMNS = ('id', 'customer_sid', 'kind', 'current_tier', 'target_tier',
 # Alerts a user has decided (or that were approved automatically) and that
 # have not gone out in an IT email yet.
 QUEUED_STATUSES = ('approved', 'rejected')
+# A closed alert whose finding comes back is raised again only when the system
+# closed it (the condition went away), never after a user's decision.
+_REOPENABLE = ('no_longer_applies', 'tier_updated', 'date_set')
 # Statuses the nightly check may still close: anything not yet final.
 _LIVE_STATUSES = ('open', 'approved', 'rejected', 'waiting')
 _IT_EMAIL_COLUMNS = ('id', 'created_at', 'created_by', 'recipients', 'subject', 'status',
@@ -438,9 +441,11 @@ class MembershipRepository:
         Reconcile the alert table with the latest evaluation, in one transaction:
           * a finding whose fingerprint has no alert yet -> a new alert, OPEN
             for a user to decide, or APPROVED straight away for the kinds that
-            need no decision (RENEW, MISSING_VALID_FROM). An existing alert
-            with that fingerprint, whatever its status, is left alone: a
-            dismissed or rejected finding is not raised again;
+            need no decision (RENEW, MISSING_VALID_FROM);
+          * a finding whose alert was closed by the system (the condition went
+            away: _REOPENABLE resolutions) -> that alert REOPENS as if new. A
+            finding a user dismissed or rejected, or one already sent to IT,
+            is not raised again;
           * a live alert (open, decided, or sent to IT) whose fingerprint is
             no longer found -> RESOLVED, as 'tier_updated' when the customer's
             tier or Valid from changed, else 'no_longer_applies'. A decided
@@ -459,22 +464,39 @@ class MembershipRepository:
             cur = conn.cursor()
             cur.execute('SELECT pg_advisory_xact_lock(%s)', (_SYNC_LOCK_KEY + 1,))
             cur.execute("""
-                SELECT id, customer_sid, fingerprint, status, current_tier
+                SELECT id, customer_sid, fingerprint, status, current_tier, resolution
                 FROM membership_alerts
                 WHERE %s::bigint IS NULL OR customer_sid = %s
             """, (customer_sid, customer_sid))
-            existing = {(int(sid), fp): (aid, status, cur_tier)
-                        for aid, sid, fp, status, cur_tier in cur.fetchall()}
-            created = resolved = refreshed = 0
+            existing = {(int(sid), fp): (aid, status, cur_tier, resolution)
+                        for aid, sid, fp, status, cur_tier, resolution in cur.fetchall()}
+            created = resolved = refreshed = reopened = 0
             for key, f in found.items():
+                auto = f['kind'] in AUTO_APPROVED_KINDS
                 if key in existing:
-                    aid, status, _ = existing[key]
+                    aid, status, _, resolution = existing[key]
                     if status in _LIVE_STATUSES:
                         cur.execute('UPDATE membership_alerts SET evidence = %s WHERE id = %s',
                                     (json.dumps(f['evidence']), aid))
                         refreshed += 1
+                    elif status == 'resolved' and resolution in _REOPENABLE:
+                        # The condition came back (an exception expired, spend
+                        # changed): raise it again, as a fresh alert.
+                        cur.execute("""
+                            UPDATE membership_alerts
+                            SET status = %s, resolution = NULL, resolved_at = NULL,
+                                evidence = %s, current_tier = %s, target_tier = %s,
+                                approval_required = %s, status_note = NULL,
+                                decided_by = %s, decided_at = CASE WHEN %s THEN NOW() END,
+                                new_valid_from = NULL, it_email_id = NULL,
+                                superseded_by_alert = NULL,
+                                updated_at = NOW(), updated_by = 'system'
+                            WHERE id = %s
+                        """, ('approved' if auto else 'open', json.dumps(f['evidence']),
+                              f['current_tier'], f['target_tier'], f['approval_required'],
+                              'system' if auto else None, auto, aid))
+                        reopened += 1
                     continue
-                auto = f['kind'] in AUTO_APPROVED_KINDS
                 cur.execute("""
                     INSERT INTO membership_alerts
                         (customer_sid, kind, current_tier, target_tier, approval_required,
@@ -485,7 +507,7 @@ class MembershipRepository:
                       f['approval_required'], json.dumps(f['evidence']), f['fingerprint'],
                       'approved' if auto else 'open', 'system' if auto else None, auto))
                 created += 1
-            for key, (aid, status, cur_tier) in existing.items():
+            for key, (aid, status, cur_tier, _res) in existing.items():
                 if status not in _LIVE_STATUSES or key in found:
                     continue
                 sid, fp = key
@@ -510,7 +532,8 @@ class MembershipRepository:
                 resolved += 1
             conn.commit()
             cur.close()
-            return {'created': created, 'resolved': resolved, 'refreshed': refreshed}
+            return {'created': created, 'resolved': resolved, 'refreshed': refreshed,
+                    'reopened': reopened}
         except Exception:
             conn.rollback()
             raise
@@ -775,6 +798,71 @@ class MembershipRepository:
             raise
         finally:
             conn.close()
+
+    def mark_email_unrecorded(self, email_id: int, result: str, error: str) -> None:
+        """
+        The email went out but finish_email failed: note that it was sent
+        (sent_at, result) while it stays 'sending', so recovery finishes it
+        instead of putting its alerts back in the queue.
+        """
+        conn = get_postgres_connection()
+        try:
+            cur = conn.cursor()
+            cur.execute("""
+                UPDATE membership_it_emails SET sent_at = NOW(), result = %s, error = %s
+                WHERE id = %s AND status = 'sending'
+            """, (result, error, email_id))
+            conn.commit()
+            cur.close()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def stuck_emails(self, older_than_minutes: int) -> List[Dict[str, Any]]:
+        """
+        IT emails left 'sending': those with sent_at went out (finish them);
+        those without, older than ``older_than_minutes``, never finished
+        sending (put their alerts back).
+        """
+        conn = get_postgres_connection()
+        try:
+            cur = conn.cursor()
+            cur.execute("""
+                SELECT id, created_by, items, result, sent_at
+                FROM membership_it_emails
+                WHERE status = 'sending'
+                  AND (sent_at IS NOT NULL OR created_at < NOW() - make_interval(mins => %s))
+                ORDER BY id
+            """, (older_than_minutes,))
+            cols = [d[0] for d in cur.description]
+            rows = [dict(zip(cols, r)) for r in cur.fetchall()]
+            cur.close()
+        finally:
+            conn.close()
+        for r in rows:
+            if isinstance(r['items'], str):
+                r['items'] = json.loads(r['items'])
+        return rows
+
+    def declined_upgrades(self, customer_sid: Optional[int] = None) -> set:
+        """(customer_sid, fingerprint) of UPGRADE alerts a user rejected that
+        closed at once (nothing to move): the review checks must not keep
+        hiding behind them."""
+        conn = get_postgres_connection()
+        try:
+            cur = conn.cursor()
+            cur.execute("""
+                SELECT customer_sid, fingerprint FROM membership_alerts
+                WHERE kind = 'UPGRADE' AND status = 'resolved' AND resolution = 'rejected'
+                  AND (%s::bigint IS NULL OR customer_sid = %s)
+            """, (customer_sid, customer_sid))
+            out = {(int(sid), fp) for sid, fp in cur.fetchall()}
+            cur.close()
+        finally:
+            conn.close()
+        return out
 
     def fail_email(self, email_id: int, error: str) -> None:
         """The email did not go out: put its alerts back in the queue."""

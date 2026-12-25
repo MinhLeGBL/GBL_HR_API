@@ -20,7 +20,8 @@ def _user() -> str:
     return getattr(g, 'email', None) or f'user:{getattr(g, "sid", "?")}'
 
 
-_ERROR_STATUS = {'NOT_FOUND': 404, 'QUEUE_CHANGED': 409, 'SEND_FAILED': 502}
+_ERROR_STATUS = {'NOT_FOUND': 404, 'QUEUE_CHANGED': 409, 'SEND_FAILED': 502,
+                 'MAIL_NOT_READY': 409, 'UPGRADE_PENDING': 409, 'NO_BACKFILL': 409}
 
 
 def _respond(result, ok=200):

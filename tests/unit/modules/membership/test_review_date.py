@@ -106,9 +106,9 @@ class TestSetReviewDate:
         assert 'Gold or Diamond' in svc.set_review_date(7, {'review_date': '2027-06-01'}, 'u', TODAY)['error']
 
     def test_not_after_a_change_was_emailed(self, svc):
-        svc.repo.list_alerts.return_value = [{'id': 1}]
+        svc.repo.list_alerts.side_effect = lambda statuses, **kw: [{'id': 1}] if statuses == ['waiting'] else []
         assert 'already emailed' in svc.set_review_date(7, {'review_date': '2027-06-01'}, 'u', TODAY)['error']
-        svc.repo.list_alerts.assert_called_once_with(['waiting'], customer_sid=7)
+        svc.repo.list_alerts.assert_any_call(['waiting'], customer_sid=7)
 
     def test_one_move_at_a_time(self, svc):
         svc.repo.create_review_move.return_value = None
@@ -211,7 +211,7 @@ class TestRepository:
 
     @patch(PG)
     def test_nightly_check_never_closes_a_queued_move(self, mock_pg):
-        conn, cur = _conn(fetchall=[(50, 7, 'REVIEW_MOVED:2027-03-01:2026122509', 'approved', 'GOLD')])
+        conn, cur = _conn(fetchall=[(50, 7, 'REVIEW_MOVED:2027-03-01:2026122509', 'approved', 'GOLD', None)])
         mock_pg.return_value = conn
         assert MembershipRepository().apply_findings([], {}, TODAY)['resolved'] == 0
 

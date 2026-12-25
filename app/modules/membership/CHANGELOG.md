@@ -280,6 +280,41 @@ recipients, counts, item snapshot, result) and `membership_valid_from_overrides`
 
 Customer IDs go out as strings, because they exceed JavaScript's safe integers.
 
+### Review fixes (PR #95, 2026-12-25)
+
+- **Sync waits for the backfill.** `sync()` refuses with `NO_BACKFILL` (409)
+  while `membership_history` is empty. The already-installed `crm_recompute`
+  timer runs the sync after deploy; recording every customer as `initial`
+  would make the backfill refuse and lose the 2023 history. `run_daily` then
+  skips the check too. `sync(allow_initial=True)` starts tracking without a
+  backfill, on purpose.
+- **No dry-run sends on a shared database.** With the dry-run mailer, Send to IT
+  works only under `FLASK_ENV` development/testing (local DB). Anywhere else
+  `mail_mode` reads as an error and the send is refused with `MAIL_NOT_READY`
+  (409), so alerts never close without IT being emailed.
+- **A sent email is always recorded.** `finish_email` is retried 3 times. If it
+  still fails, the email is marked as gone out (`sent_at`, `result`, still
+  `sending`) and the API answers `recorded: false` with a warning.
+  `recover_stuck_emails()` runs before each send and in the nightly run: it
+  finishes emails that went out, and puts back in the queue those still
+  `sending` after 30 minutes with no record of going out.
+- **Findings come back.** A finding whose alert the system closed
+  (`no_longer_applies`, `tier_updated`, `date_set`) reopens that alert when the
+  condition returns, e.g. after an exception expires. A user's dismissal or
+  rejection, or an alert already sent to IT, is still never raised again.
+  `apply_findings` now also returns `reopened`.
+- **A rejected-and-closed upgrade no longer hides the review.** When the upgrade
+  found was rejected with nothing to move (no tier, or first year), the check
+  runs again without it (`evaluate_customer(skip_upgrade=True)`), so the year
+  still gets its RENEW/DOWNGRADE.
+- **One Valid from per customer per email.** Moving a review date is refused
+  (`UPGRADE_PENDING`, 409) while an upgrade for that customer is open, approved
+  or rejected. Approving or rejecting an upgrade is skipped while a review move
+  for that customer is queued (`blocked_by_review_move` in the result).
+- **The strongest exception applies** (`rules.strongest_exception`): a newer
+  Gold exception no longer hides an older, still-valid Diamond one. This holds
+  in the nightly check, the customer dialog and the one-customer re-check.
+
 ### ⚠ Deploy
 
 This release adds tables, and the backfill must run before the first sync:

@@ -17,8 +17,9 @@ from zoneinfo import ZoneInfo
 from app.core.database import get_postgres_connection
 from . import it_email
 from .repository import QUEUED_STATUSES, SETTING_KEYS, MembershipRepository
-from .rules import (DECISION_KINDS, DEFAULT_SETTINGS, VIP_TIERS, add_one_year, tier_progress,
+from .rules import (DECISION_KINDS, DEFAULT_SETTINGS, REVIEW_MOVED, VIP_TIERS, add_one_year, tier_progress,
                     evaluate_customer, fingerprint, latest_anniversary, minus_one_year,
+                    strongest_exception,
                     qualified_tier, roll_valid_from, spend_window, thresholds_vnd,
                     undated_finding, window_stats, YEAR_DAYS)
 from .tracking import build_year_view, classify_change, normalize_tier, parse_valid_from
@@ -34,6 +35,11 @@ STATUS_GROUPS = {'active': ['open', 'approved', 'rejected', 'waiting'],
 MAX_IT_RECIPIENTS = 20
 # A moved review date must be after today and at most this far ahead (a typo guard).
 MAX_REVIEW_MOVE_DAYS = 3 * 366
+# Dry-run mail (logged, not sent) is only allowed against a local database.
+_DRYRUN_SEND_ENVS = ('development', 'testing')
+# An IT email still 'sending' after this long, with no record that it went
+# out, is treated as never sent and its alerts go back in the queue.
+_STUCK_EMAIL_MINUTES = 30
 _EMAIL_RE = re.compile(r'^[^@\s,;]+@[^@\s,;]+\.[^@\s,;]+$')
 # Bills are read from the earliest spend window start (a membership year still
 # waiting for its review can begin more than a year ago), but never further
@@ -116,10 +122,24 @@ class MembershipService:
     # ------------------------------------------------------------------
     # Daily job
     # ------------------------------------------------------------------
-    def sync(self, triggered_by: str = 'system', today: Optional[date] = None) -> Dict[str, Any]:
-        """Record every tier change in Retail Pro since the last sync."""
+    def sync(self, triggered_by: str = 'system', today: Optional[date] = None,
+             allow_initial: bool = False) -> Dict[str, Any]:
+        """
+        Record every tier change in Retail Pro since the last sync.
+
+        Refuses while membership_history is empty: the one-time backfill
+        (scripts/jobs/membership_backfill.py) must run first, because it
+        refuses once any row exists, and a first sync would record every
+        customer as 'initial' and lose the 2023 backup and Valid from history.
+        ``allow_initial=True`` starts tracking without a backfill, on purpose.
+        """
         today = today or sync_effective_date()
         started = datetime.now(_LOCAL_TZ)
+        if not allow_initial and self.repo.count_events() == 0:
+            error = ('Membership history is empty: run scripts/jobs/membership_backfill.py '
+                     '--apply before the first sync.')
+            self.repo.log_run('sync', triggered_by, started, None, error)
+            return {'success': False, 'code': 'NO_BACKFILL', 'error': error}
         try:
             current = self.repo.fetch_current_tiers()
             phones = self.repo.fetch_customer_phones()
@@ -152,14 +172,16 @@ class MembershipService:
             customers = {sid: apply_override(c, overrides.get(sid))
                          for sid, c in self.repo.list_customers().items()}
             bills = self.repo.fetch_bills(bills_since(list(customers.values()), today))
-            exceptions = {}
+            by_customer: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
             for ex in self.repo.list_exceptions(active_on=today):
-                exceptions.setdefault(int(ex['customer_sid']), ex)   # newest first
+                by_customer[int(ex['customer_sid'])].append(ex)
+            declined = self.repo.declined_upgrades()
             findings = []
             for sid, cust in customers.items():
-                for f in evaluate_customer(cust, self._bills_until(bills.get(sid, []), today),
-                                           settings, today, exceptions.get(sid)):
-                    findings.append({**f, 'customer_sid': sid, 'fingerprint': fingerprint(cust, f)})
+                findings += self._findings(sid, cust, self._bills_until(bills.get(sid, []), today),
+                                           settings, today,
+                                           strongest_exception(by_customer.get(sid, []), today),
+                                           declined)
             for ev in self.repo.list_undated_events():
                 sid = int(ev['customer_sid'])
                 cust = customers.get(sid, {'tier': None, 'valid_from_raw': None})
@@ -179,18 +201,52 @@ class MembershipService:
         return {'success': True, **summary}
 
     @staticmethod
+    def _findings(sid: int, cust: Dict[str, Any], bills: List[Dict[str, Any]],
+                  settings: Dict[str, Any], today: date, exception: Optional[Dict[str, Any]],
+                  declined: set) -> List[Dict[str, Any]]:
+        """
+        The policy findings for one customer, with fingerprints. When the
+        upgrade found was already rejected and closed (``declined``), the check
+        runs again without it, so the customer's review is not hidden for good.
+        """
+        out = [{**f, 'customer_sid': sid, 'fingerprint': fingerprint(cust, f)}
+               for f in evaluate_customer(cust, bills, settings, today, exception)]
+        if any(f['kind'] == 'UPGRADE' and (sid, f['fingerprint']) in declined for f in out):
+            out = [{**f, 'customer_sid': sid, 'fingerprint': fingerprint(cust, f)}
+                   for f in evaluate_customer(cust, bills, settings, today, exception,
+                                              skip_upgrade=True)]
+        return out
+
+    @staticmethod
     def _bills_until(bills: List[Dict[str, Any]], today: date) -> List[Dict[str, Any]]:
         return [b for b in bills if b['bill_date'] <= today]
 
     def run_daily(self, triggered_by: str = 'system') -> Dict[str, Any]:
-        """Sync, then evaluate. Evaluation still runs on yesterday's tiers if the sync fails."""
+        """
+        Sync, then evaluate. Evaluation still runs on yesterday's tiers if the
+        sync fails, but not before the backfill (there is nothing to check).
+        Also finishes IT emails left half-done by an earlier failure.
+        """
         out: Dict[str, Any] = {'success': True}
-        for step in ('sync', 'evaluate'):
-            try:
-                out[step] = getattr(self, step)(triggered_by)
-            except Exception as e:
+        try:
+            out['sync'] = self.sync(triggered_by)
+            if not out['sync']['success']:
                 out['success'] = False
-                out[step] = {'success': False, 'error': str(e)}
+        except Exception as e:
+            out['success'] = False
+            out['sync'] = {'success': False, 'error': str(e)}
+        if out['sync'].get('code') == 'NO_BACKFILL':
+            out['evaluate'] = {'success': False, 'error': 'skipped: no membership history yet'}
+            return out
+        try:
+            out['recovered_emails'] = self.recover_stuck_emails()
+        except Exception as e:  # noqa: BLE001 — retried on the next run
+            out['recovered_emails'] = {'error': str(e)}
+        try:
+            out['evaluate'] = self.evaluate(triggered_by)
+        except Exception as e:
+            out['success'] = False
+            out['evaluate'] = {'success': False, 'error': str(e)}
         return out
 
     # ------------------------------------------------------------------
@@ -288,9 +344,15 @@ class MembershipService:
         if decision == 'reject' and not note:
             return {'success': False, 'error': 'A reason is required to reject'}
         overrides = self.repo.valid_from_overrides()
+        # A queued review move already tells IT a Valid from for that customer.
+        moving = {int(m['customer_sid']) for m in self.repo.list_alerts(['approved'], kind=REVIEW_MOVED)}
         decisions = []
+        blocked = 0
         for a in self.repo.get_alerts(ids):
             if a['status'] != 'open' or a['kind'] not in DECISION_KINDS:
+                continue
+            if a['kind'] == 'UPGRADE' and int(a['customer_sid']) in moving:
+                blocked += 1
                 continue
             if decision == 'approve':
                 decisions.append({'id': a['id'], 'status': 'approved'})
@@ -304,7 +366,10 @@ class MembershipService:
             else:
                 decisions.append({'id': a['id'], 'status': 'rejected', 'new_valid_from': new_vf})
         n = self.repo.record_decisions(decisions, note, user) if decisions else 0
-        return {'success': True, 'updated': n, 'skipped': len(ids) - n}
+        out = {'success': True, 'updated': n, 'skipped': len(ids) - n}
+        if blocked:
+            out['blocked_by_review_move'] = blocked
+        return out
 
     # ------------------------------------------------------------------
     # The IT email
@@ -347,12 +412,24 @@ class MembershipService:
 
     @staticmethod
     def _mail_mode() -> str:
-        """'smtp' when sending for real, 'dryrun' when it would only be logged."""
+        """
+        'smtp' when sending for real; 'dryrun' when it would only be logged,
+        which is allowed only against a local database (development/testing).
+        Anywhere else a dry run would close alerts and give the tool new Valid
+        from dates while IT gets nothing, so it reads as an error and blocks
+        sending.
+        """
+        import os
         from app.core.mail import DryRunMailer, MailError, get_mailer
         try:
-            return 'dryrun' if isinstance(get_mailer(), DryRunMailer) else 'smtp'
+            if not isinstance(get_mailer(), DryRunMailer):
+                return 'smtp'
         except MailError as e:
             return f'error: {e}'
+        if os.getenv('FLASK_ENV') in _DRYRUN_SEND_ENVS:
+            return 'dryrun'
+        return ('error: mail is in test mode (dry-run), so nothing would reach IT; '
+                'set MAIL_BACKEND=smtp on the server')
 
     def it_email_preview(self, today: Optional[date] = None) -> Dict[str, Any]:
         today = today or local_today()
@@ -372,6 +449,10 @@ class MembershipService:
         if not recipients:
             return {'success': False, 'code': 'NO_RECIPIENTS',
                     'error': 'No IT recipients set. Add them on the Settings tab.'}
+        mode = self._mail_mode()
+        if mode.startswith('error'):
+            return {'success': False, 'code': 'MAIL_NOT_READY', 'error': mode[len('error: '):]}
+        self.recover_stuck_emails()
         items = self._queue_items(today)
         if not items:
             return {'success': False, 'error': 'Nothing to send: approve or reject alerts first'}
@@ -395,7 +476,13 @@ class MembershipService:
         except Exception as e:  # noqa: BLE001 — any failure puts the queue back
             self.repo.fail_email(email_id, str(e))
             return {'success': False, 'code': 'SEND_FAILED', 'error': f'Email not sent: {e}'}
-        self.repo.finish_email(email_id, items, user, result)
+        recorded = self._finish_email(email_id, items, user, result)
+        if not recorded:
+            return {'success': True, 'email_id': email_id, 'result': result, 'counts': counts,
+                    'total': len(items), 'recipients': recipients, 'rechecked': {},
+                    'recorded': False,
+                    'warning': 'The email was sent, but saving that failed. The alerts will be '
+                               'moved on automatically at the next send or nightly run.'}
         # A moved review takes effect now that IT has been told: re-check those
         # customers at once, so one whose new review is near shows as AT_RISK.
         rechecked = {}
@@ -407,6 +494,44 @@ class MembershipService:
                     rechecked[it['customer_sid']] = f'error: {e}'
         return {'success': True, 'email_id': email_id, 'result': result, 'counts': counts,
                 'total': len(items), 'recipients': recipients, 'rechecked': rechecked}
+
+    def _finish_email(self, email_id: int, items: List[Dict[str, Any]], user: str,
+                      result: str, attempts: int = 3) -> bool:
+        """
+        Record a sent email (finish_email), retrying a transient failure. If it
+        still fails, note that the mail went out so recover_stuck_emails
+        finishes it later instead of leaving its alerts claimed for good.
+        """
+        error = None
+        for _ in range(attempts):
+            try:
+                self.repo.finish_email(email_id, items, user, result)
+                return True
+            except Exception as e:  # noqa: BLE001 — retried, then recorded for recovery
+                error = e
+        try:
+            self.repo.mark_email_unrecorded(email_id, result, f'sent; recording failed: {error}')
+        except Exception:  # noqa: BLE001 — the row stays 'sending'; recovery re-queues it
+            pass
+        return False
+
+    def recover_stuck_emails(self) -> Dict[str, int]:
+        """
+        Finish IT emails left 'sending': one that went out (sent_at set) moves
+        its alerts on as finish_email would; one with no record of going out,
+        older than _STUCK_EMAIL_MINUTES, puts its alerts back in the queue (IT
+        may get that list twice, which is harmless).
+        """
+        finished = requeued = 0
+        for row in self.repo.stuck_emails(_STUCK_EMAIL_MINUTES):
+            if row['sent_at'] is not None:
+                self.repo.finish_email(row['id'], row['items'] or [], row['created_by'],
+                                       row['result'] or 'sent')
+                finished += 1
+            else:
+                self.repo.fail_email(row['id'], 'Did not finish sending; put back in the queue')
+                requeued += 1
+        return {'finished': finished, 'requeued': requeued}
 
     def list_it_emails(self) -> Dict[str, Any]:
         rows = self.repo.list_it_emails(30)
@@ -437,8 +562,7 @@ class MembershipService:
         since = bills_since([cust], today)
         bills = self._bills_until(self.repo.fetch_bills(since, customer_sid).get(customer_sid, []), today)
         exceptions = self.repo.list_exceptions(customer_sid=customer_sid)
-        active_ex = next((e for e in exceptions if e['revoked_at'] is None and
-                          (e['valid_until'] is None or e['valid_until'] >= today)), None)
+        active_ex = strongest_exception(exceptions, today)
         vf = parse_valid_from(cust['valid_from_raw'])
         w_start, w_end, w_kind = spend_window(cust.get('tier'), vf, today)
         bills_from = min(w_start, today - timedelta(days=YEAR_DAYS - 1))
@@ -460,7 +584,9 @@ class MembershipService:
             'review_date': add_one_year(vf).isoformat() if vf and cust['tier'] in VIP_TIERS else None,
             'thresholds_vnd': {t: {k: round(v) for k, v in d.items()} for t, d in th.items()},
             'review_notice_days': int(settings['review_notice_days']),
-            'findings': evaluate_customer(cust, bills, settings, today, active_ex),
+            'findings': [{k: v for k, v in f.items() if k not in ('customer_sid', 'fingerprint')}
+                         for f in self._findings(customer_sid, cust, bills, settings, today, active_ex,
+                                                 self.repo.declined_upgrades(customer_sid))],
         }
         history = self.get_history(customer_sid, include_superseded=True)['history']
         for h in history:
@@ -515,6 +641,10 @@ class MembershipService:
         previous = add_one_year(vf)
         if new_review == previous:
             return {'success': False, 'error': 'That is already the review date'}
+        if self.repo.list_alerts(['open', 'approved', 'rejected'], kind='UPGRADE', customer_sid=customer_sid):
+            return {'success': False, 'code': 'UPGRADE_PENDING',
+                    'error': 'This customer has an upgrade to decide or send. Handle it first: '
+                             'one IT email must not both upgrade them and move their review date.'}
         if self.repo.list_alerts(['waiting'], customer_sid=customer_sid):
             return {'success': False, 'error': 'A change for this customer was already emailed to IT. '
                                                'Wait for it to show in Retail Pro, then move the review date.'}
@@ -538,9 +668,10 @@ class MembershipService:
         settings = self.repo.get_settings()
         bills = self._bills_until(self.repo.fetch_bills(
             bills_since([cust], today), customer_sid).get(customer_sid, []), today)
-        exception = next(iter(self.repo.list_exceptions(customer_sid=customer_sid, active_on=today)), None)
-        findings = [{**f, 'customer_sid': customer_sid, 'fingerprint': fingerprint(cust, f)}
-                    for f in evaluate_customer(cust, bills, settings, today, exception)]
+        exception = strongest_exception(
+            self.repo.list_exceptions(customer_sid=customer_sid, active_on=today), today)
+        findings = self._findings(customer_sid, cust, bills, settings, today, exception,
+                                  self.repo.declined_upgrades(customer_sid))
         for ev in self.repo.list_undated_events(customer_sid):
             f = undated_finding(cust, ev, _BACKUP_DATE)
             findings.append({**f, 'customer_sid': customer_sid,

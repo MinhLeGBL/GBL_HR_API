@@ -224,7 +224,7 @@ class TestRepository:
     @pytest.mark.parametrize('status', ['approved', 'rejected'])
     @patch(PG)
     def test_decided_but_unsent_alert_closes_when_no_longer_found(self, mock_pg, status):
-        conn, cur = _conn(fetchall=[(10, 1, 'DOWNGRADE:MEMBER:GOLD:2025-12-01', status, 'GOLD')])
+        conn, cur = _conn(fetchall=[(10, 1, 'DOWNGRADE:MEMBER:GOLD:2025-12-01', status, 'GOLD', None)])
         mock_pg.return_value = conn
         out = MembershipRepository().apply_findings(
             [], {1: {'tier': 'MEMBER', 'valid_from_raw': '01-Dec-25'}}, TODAY)
@@ -233,7 +233,7 @@ class TestRepository:
 
     @patch(PG)
     def test_legacy_raw_fingerprint_compares_as_a_date(self, mock_pg):
-        conn, cur = _conn(fetchall=[(10, 1, 'DOWNGRADE:MEMBER:GOLD:01-Dec-25', 'open', 'GOLD')])
+        conn, cur = _conn(fetchall=[(10, 1, 'DOWNGRADE:MEMBER:GOLD:01-Dec-25', 'open', 'GOLD', None)])
         mock_pg.return_value = conn
         MembershipRepository().apply_findings(
             [], {1: {'tier': 'GOLD', 'valid_from_raw': '2025-12-01'}}, TODAY)
@@ -454,7 +454,7 @@ class TestItEmail:
         svc.repo.claim_queue.return_value = None
         with patch(MAILER) as get_mailer:
             assert svc.send_it_email('u', TODAY)['code'] == 'QUEUE_CHANGED'
-        get_mailer.assert_not_called()
+        get_mailer.return_value.send.assert_not_called()
 
     def test_failed_send_puts_the_queue_back(self, svc):
         svc.repo.list_queue.return_value = self.QUEUE
