@@ -17,6 +17,7 @@ jobs:
       commission: ${{ steps.changes.outputs.commission }}
       crm: ${{ steps.changes.outputs.crm }}
       custom_reports: ${{ steps.changes.outputs.custom_reports }}
+      membership: ${{ steps.changes.outputs.membership }}
       dashboard: ${{ steps.changes.outputs.dashboard }}
       employees: ${{ steps.changes.outputs.employees }}
       handcarry: ${{ steps.changes.outputs.handcarry }}
@@ -59,6 +60,10 @@ jobs:
             custom_reports:
               - 'app/modules/custom_reports/**'
               - 'tests/unit/modules/custom_reports/**'
+            membership:
+              - 'app/modules/membership/**'
+              - 'tests/unit/modules/membership/**'
+              - 'scripts/jobs/membership_backfill.py'
             dashboard:
               - 'app/modules/dashboard/**'
               - 'tests/unit/modules/dashboard/**'
@@ -127,6 +132,7 @@ jobs:
           [ "${{ needs.detect.outputs.commission }}" = "true" ]  && PATHS="$PATHS tests/unit/modules/commission"
           [ "${{ needs.detect.outputs.crm }}" = "true" ]         && PATHS="$PATHS tests/unit/modules/crm"
           [ "${{ needs.detect.outputs.custom_reports }}" = "true" ] && PATHS="$PATHS tests/unit/modules/custom_reports"
+          [ "${{ needs.detect.outputs.membership }}" = "true" ]  && PATHS="$PATHS tests/unit/modules/membership"
           [ "${{ needs.detect.outputs.dashboard }}" = "true" ]   && PATHS="$PATHS tests/unit/modules/dashboard"
           [ "${{ needs.detect.outputs.employees }}" = "true" ]   && PATHS="$PATHS tests/unit/modules/employees"
           [ "${{ needs.detect.outputs.handcarry }}" = "true" ]   && PATHS="$PATHS tests/unit/modules/handcarry"

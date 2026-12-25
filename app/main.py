@@ -14,6 +14,7 @@ from app.modules.dashboard.routes import dashboard_bp
 from app.modules.auth.user_routes import user_bp
 from app.modules.bathroom.routes import bathroom_bp
 from app.modules.crm.routes import crm_bp
+from app.modules.membership.routes import membership_bp
 from app.modules.custom_reports.routes import custom_reports_bp
 from app.modules.handcarry.routes import handcarry_bp
 from app.modules.account_payable.routes import account_payable_bp
@@ -70,6 +71,7 @@ def create_app():
     app.register_blueprint(user_bp)
     app.register_blueprint(bathroom_bp)
     app.register_blueprint(crm_bp)
+    app.register_blueprint(membership_bp)
     app.register_blueprint(custom_reports_bp)
     app.register_blueprint(handcarry_bp)
     app.register_blueprint(account_payable_bp)

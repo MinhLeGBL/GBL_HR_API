@@ -5,6 +5,21 @@
 Daily job that pulls customer transaction data from Oracle, scores via the
 luxury hybrid RFM model, and writes results to PostgreSQL.
 
+It first runs the **membership daily run** (`MembershipService().run_daily()`,
+membership 1.0.0): the tier sync records every change to `CUSTOMER.INFO1` in
+`membership_history` — the only place tier history is kept, because Retail Pro
+overwrites the field — then the policy check raises alerts. Membership and the
+RFM recompute are independent: if either fails the job exits 1, but the other
+still runs.
+
+### Membership backfill (one-time, before the first sync)
+
+```bash
+FLASK_ENV=remote PYTHONPATH=. .venv/bin/python scripts/jobs/membership_backfill.py \
+    --snapshot ../membership_snapshot_2026-12-25T1336.csv            # dry run
+# ... add --apply to write; refuses if any history already exists
+```
+
 ### Manual run (dev)
 
 ```bash
@@ -24,7 +39,7 @@ sudo systemctl enable --now gbl-crm-recompute.timer
 # Verify timer is scheduled
 systemctl list-timers | grep crm
 
-# Manual trigger (test without waiting for 3am)
+# Manual trigger (test without waiting for 02:00 +07 — the timer is 19:00 UTC)
 sudo systemctl start gbl-crm-recompute.service
 
 # View logs

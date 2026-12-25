@@ -126,6 +126,36 @@ def update_config():
     return jsonify(result), 200
 
 
+# ----------------------------------------------------------------------
+# Membership tiers (read through the membership module)
+# ----------------------------------------------------------------------
+@crm_bp.route('/membership', methods=['GET'])
+@token_required
+def get_membership_year():
+    year = request.args.get('year', type=int)
+    try:
+        if year is None:
+            from app.modules.membership.service import local_today
+            year = local_today().year
+        result = crm_service.get_membership_year(year)
+    except Exception as e:
+        return jsonify({'success': False, 'error': str(e)}), 500
+    if not result['success']:
+        status = 400 if result.get('code') == 'INVALID_YEAR' else 503
+        return jsonify(result), status
+    return jsonify(result), 200
+
+
+@crm_bp.route('/membership/customers/<int:customer_sid>/history', methods=['GET'])
+@token_required
+def get_membership_history(customer_sid):
+    try:
+        result = crm_service.get_membership_history(customer_sid)
+    except Exception as e:
+        return jsonify({'success': False, 'error': str(e)}), 500
+    return jsonify(result), 200
+
+
 @crm_bp.route('/admin/recompute', methods=['POST'])
 @admin_required
 def admin_recompute():

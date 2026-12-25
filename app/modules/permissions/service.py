@@ -131,7 +131,8 @@ class PermissionService:
                 ('HAND_CARRY', 'Hand Carry', 'Hand-carry UPC catalog under Commission (CR #57)'),
                 ('LIVE_COMPARISON', 'Live Sale Comparison', 'Two-period sale comparison report under Report (CR #78)'),
                 ('WEEKLY_REPORT', 'Weekly Report', 'Weekly sales report under Report — view, approve and send'),
-                ('CUSTOM_REPORTS', 'Custom Reports', 'Self-service query engine over sales, imports and sell-through under Report')
+                ('CUSTOM_REPORTS', 'Custom Reports', 'Self-service query engine over sales, imports and sell-through under Report'),
+                ('MEMBERSHIP', 'Membership', 'Customer membership tracking and policy alerts under Management')
                 ON CONFLICT (code) DO NOTHING
             ''')
 

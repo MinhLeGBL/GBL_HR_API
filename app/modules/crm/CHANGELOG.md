@@ -7,6 +7,49 @@ The CRM module predates per-module versioning (it shipped incrementally as
 CR #40–#53). Version tracking starts here at `1.0.0`; this entry records the
 first change made under the tracked scheme.
 
+## [1.3.0] — 2026-12-25
+
+### Added — Membership Status card data
+
+The CRM page's new Membership Status card (in place of Product Analysis by
+Segment) shows each customer's tier at every month end of a year.
+
+Tier **tracking** — the append-only history of `CUSTOMER.INFO1`, the daily sync,
+the backfill and the policy alerts — was first built inside this module and then
+moved, before any deploy, to the new **`membership`** module (membership 1.0.0;
+see [its CHANGELOG](../membership/CHANGELOG.md)). CRM keeps only the two read
+endpoints below, which call `MembershipService` through a lazy import. It owns no
+membership tables, queries or sync route.
+
+### API (new endpoints, under `/api/v1/crm`)
+
+- `GET /membership?year=YYYY` returns each customer's tier at every month end of
+  the year, together with monthly spend (`token_required`). `year` defaults to the
+  current year in local time and must be between 2023 and the current year.
+  ```
+  { success, year, today, tracking_started, last_sync,
+    months: [ { month, as_of, status: tracked|estimated|untracked|future,
+                counts: {DIAMOND, GOLD, MEMBER, STAFF, OTHER, NONE},
+                upgrades, downgrades, changes, known_customers } × 12 ],
+    customers: [ { customer_sid (STRING — SIDs exceed JS safe integers), cust_code, name, phone, active, current_tier,
+                   valid_from, tiers[12], known[12], estimated[12],
+                   changes[12] (upgrade|downgrade|change|null),
+                   revenue[12], invoices[12] } ] }
+  ```
+  - The running month is evaluated **as of today**.
+  - A customer is listed when they held a tier in at least one known month of the year.
+  - Revenue is the RFM `_NET_REVENUE` (ex-tax, sales lines only).
+  - Errors: 400 `INVALID_YEAR`; 503 `NOT_TRACKED` (no sync has run yet); 500 on an
+    Oracle/DB error.
+  - Measured: 1.9s and about 1.5 MB uncompressed for 2026 (2,418 customers).
+- `GET /membership/customers/<sid>/history` returns every event, newest first, each
+  with `change` set to `initial | observed | upgrade | downgrade | change`.
+
+### Deploy
+
+Nothing for this module: the tables and the backfill belong to the membership
+module's deploy steps.
+
 ## [1.2.0] — 2026-07-16
 
 ### Fixed — revenue double-applied the item discount (RFM monetary undercounted)
