@@ -8,6 +8,7 @@ then send IT one email listing what to change in Retail Pro. It never
 changes a tier itself: the Oracle account is read-only, and by the user's
 instruction the tool notifies, it does not automate.
 """
+import logging
 import re
 from collections import defaultdict
 from datetime import date, datetime, timedelta
@@ -39,9 +40,13 @@ MAX_IT_RECIPIENTS = 20
 MAX_REVIEW_MOVE_DAYS = 3 * 366
 # Dry-run mail (logged, not sent) is only allowed against a local database.
 _DRYRUN_SEND_ENVS = ('development', 'testing')
+logger = logging.getLogger(__name__)
 # An IT email still 'sending' after this long, with no record that it went
 # out, is treated as never sent and its alerts go back in the queue.
 _STUCK_EMAIL_MINUTES = 30
+# IT email sections that give the tool a new Valid from (finish_email stores
+# it): an item with none is not sent.
+_NEEDS_NEW_VF = ('renew', 'extend', 'review')
 _EMAIL_RE = re.compile(r'^[^@\s,;]+@[^@\s,;]+\.[^@\s,;]+$')
 # Bills are read from the earliest spend window start (a membership year still
 # waiting for its review can begin more than a year ago), but never further
@@ -95,6 +100,23 @@ def apply_override(cust: Dict[str, Any], override: Optional[Dict[str, Any]]) -> 
         return {**cust, 'valid_from_raw': roll_valid_from(vf).isoformat(),
                 'valid_from_source': 'rolled', 'rp_valid_from': rp}
     return {**cust, 'valid_from_source': 'retail_pro', 'rp_valid_from': rp}
+
+
+def _text(v: Any) -> str:
+    """A request field as trimmed text; anything that is not a string is ''."""
+    return v.strip() if isinstance(v, str) else ''
+
+
+def _whole(v: Any) -> int:
+    """A whole number from a request field; 5000.5 or True is refused
+    (ValueError / TypeError) instead of being cut down silently."""
+    if isinstance(v, bool):
+        raise TypeError('not a number')
+    if isinstance(v, float):
+        if not v.is_integer():
+            raise ValueError('not a whole number')
+        return int(v)
+    return int(v)
 
 
 def bills_since(customers: List[Dict[str, Any]], today: date) -> date:
@@ -177,7 +199,7 @@ class MembershipService:
             by_customer: Dict[int, List[Dict[str, Any]]] = defaultdict(list)
             for ex in self.repo.list_exceptions(active_on=today):
                 by_customer[int(ex['customer_sid'])].append(ex)
-            declined = self.repo.declined_upgrades()
+            declined = self.repo.declined_upgrades(today=today)
             findings = []
             for sid, cust in customers.items():
                 findings += self._findings(sid, cust, self._bills_until(bills.get(sid, []), today),
@@ -239,7 +261,7 @@ class MembershipService:
             out['sync'] = {'success': False, 'error': str(e)}
         if out['sync'].get('code') == 'NO_BACKFILL':
             out['evaluate'] = {'success': False, 'error': 'skipped: no membership history yet'}
-            return out
+            return self._run_failure(out)
         try:
             out['recovered_emails'] = self.recover_stuck_emails()
         except Exception as e:  # noqa: BLE001 — retried on the next run
@@ -249,6 +271,21 @@ class MembershipService:
         except Exception as e:
             out['success'] = False
             out['evaluate'] = {'success': False, 'error': str(e)}
+        return self._run_failure(out)
+
+    @staticmethod
+    def _run_failure(out: Dict[str, Any]) -> Dict[str, Any]:
+        """On a failed run, put the first failure's code and error at the top
+        (the route turns the code into the HTTP status)."""
+        if out['success']:
+            return out
+        sync, ev = out.get('sync') or {}, out.get('evaluate') or {}
+        if sync.get('success') is False:
+            out['code'] = sync.get('code') or 'SYNC_FAILED'
+            out['error'] = sync.get('error') or 'The sync failed'
+        else:
+            out['code'] = ev.get('code') or 'EVALUATE_FAILED'
+            out['error'] = ev.get('error') or 'The policy check failed'
         return out
 
     # ------------------------------------------------------------------
@@ -312,9 +349,9 @@ class MembershipService:
         """Dismiss or reopen a notice (At risk, Date unknown)."""
         if status not in ('open', 'dismissed'):
             return {'success': False, 'error': 'status must be open or dismissed'}
-        if status == 'dismissed' and not (note or '').strip():
+        if status == 'dismissed' and not _text(note):
             return {'success': False, 'error': 'A reason is required to dismiss an alert'}
-        if not self.repo.update_alert_status(alert_id, status, (note or '').strip() or None, user):
+        if not self.repo.update_alert_status(alert_id, status, _text(note) or None, user):
             return {'success': False, 'code': 'NOT_FOUND',
                     'error': 'Alert not found, closed, or not a notice (approve or reject upgrades '
                              'and downgrades instead)'}
@@ -337,7 +374,7 @@ class MembershipService:
         ids = sorted({int(i) for i in alert_ids or []})
         if not ids:
             return {'success': False, 'error': 'Select at least one alert'}
-        note = (note or '').strip() or None
+        note = _text(note) or None
         if decision == 'undo':
             n = self.repo.undo_decisions(ids, user) + self.repo.cancel_review_moves(ids, user)
             return {'success': True, 'updated': n, 'skipped': len(ids) - n}
@@ -386,6 +423,10 @@ class MembershipService:
                 # A new card starts the day IT is asked, unless the user moved
                 # the review date while the upgrade waited to be sent.
                 new_vf = a.get('new_valid_from') or today
+            if new_vf is None and section in _NEEDS_NEW_VF:
+                # Nothing to tell IT (the Valid from no longer parses): leave it
+                # out; the nightly check closes it or raises a missing Valid from.
+                continue
             items.append({
                 'alert_id': a['id'], 'customer_sid': str(sid), 'section': section,
                 'review_date': (a.get('evidence') or {}).get('review_date') if section == 'review' else None,
@@ -447,7 +488,10 @@ class MembershipService:
         mode = self._mail_mode()
         if mode.startswith('error'):
             return {'success': False, 'code': 'MAIL_NOT_READY', 'error': mode[len('error: '):]}
-        self.recover_stuck_emails()
+        try:
+            self.recover_stuck_emails()
+        except Exception as e:  # noqa: BLE001 — a stuck email must not block this one
+            logger.exception('membership: recovering stuck IT emails failed: %s', e)
         items = self._queue_items(today)
         if not items:
             return {'success': False, 'error': 'Nothing to send: approve or reject alerts first'}
@@ -517,16 +561,22 @@ class MembershipService:
         older than _STUCK_EMAIL_MINUTES, puts its alerts back in the queue (IT
         may get that list twice, which is harmless).
         """
-        finished = requeued = 0
+        finished = requeued = failed = 0
         for row in self.repo.stuck_emails(_STUCK_EMAIL_MINUTES):
-            if row['sent_at'] is not None:
-                self.repo.finish_email(row['id'], row['items'] or [], row['created_by'],
-                                       row['result'] or 'sent')
-                finished += 1
-            else:
-                self.repo.fail_email(row['id'], 'Did not finish sending; put back in the queue')
-                requeued += 1
-        return {'finished': finished, 'requeued': requeued}
+            # One by one: an email that cannot be recorded stays 'sending' and
+            # is retried next time, without holding up the others.
+            try:
+                if row['sent_at'] is not None:
+                    self.repo.finish_email(row['id'], row['items'] or [], row['created_by'],
+                                           row['result'] or 'sent')
+                    finished += 1
+                else:
+                    self.repo.fail_email(row['id'], 'Did not finish sending; put back in the queue')
+                    requeued += 1
+            except Exception as e:  # noqa: BLE001 — logged; the others still recover
+                logger.exception('membership: IT email %s could not be recovered: %s', row['id'], e)
+                failed += 1
+        return {'finished': finished, 'requeued': requeued, 'failed': failed}
 
     def list_it_emails(self) -> Dict[str, Any]:
         rows = self.repo.list_it_emails(30)
@@ -581,7 +631,7 @@ class MembershipService:
             'review_notice_days': int(settings['review_notice_days']),
             'findings': [{k: v for k, v in f.items() if k not in ('customer_sid', 'fingerprint')}
                          for f in self._findings(customer_sid, cust, bills, settings, today, active_ex,
-                                                 self.repo.declined_upgrades(customer_sid))],
+                                                 self.repo.declined_upgrades(customer_sid, today))],
         }
         history = self.get_history(customer_sid, include_superseded=True)['history']
         for h in history:
@@ -648,7 +698,7 @@ class MembershipService:
         new_vf = minus_one_year(new_review)
         evidence = {'review_date': new_review.isoformat(), 'previous_review_date': previous.isoformat(),
                     'valid_from': vf.isoformat(), 'new_valid_from': new_vf.isoformat()}
-        note = (payload.get('note') or '').strip() or None
+        note = _text(payload.get('note')) or None
         alert_id, updated = self.repo.move_review(customer_sid, cust['tier'], new_vf, evidence, note, user)
         if alert_id is None:
             return {'success': False, 'error': 'This customer is in an IT email being sent right now. '
@@ -668,7 +718,7 @@ class MembershipService:
         exception = strongest_exception(
             self.repo.list_exceptions(customer_sid=customer_sid, active_on=today), today)
         findings = self._findings(customer_sid, cust, bills, settings, today, exception,
-                                  self.repo.declined_upgrades(customer_sid))
+                                  self.repo.declined_upgrades(customer_sid, today))
         for ev in self.repo.list_undated_events(customer_sid):
             f = undated_finding(cust, ev, _BACKUP_DATE)
             findings.append({**f, 'customer_sid': customer_sid,
@@ -686,9 +736,10 @@ class MembershipService:
     # ------------------------------------------------------------------
     # History (CRM card + corrections)
     # ------------------------------------------------------------------
-    def get_year(self, year: int, today: Optional[date] = None) -> Dict[str, Any]:
+    def get_year(self, year: Optional[int] = None, today: Optional[date] = None) -> Dict[str, Any]:
         """Each customer's tier at every month end of ``year``, plus monthly spend."""
         today = today or local_today()
+        year = today.year if year is None else year
         if year < MIN_YEAR or year > today.year:
             return {'success': False, 'code': 'INVALID_YEAR',
                     'error': f'year must be between {MIN_YEAR} and {today.year}'}
@@ -742,7 +793,7 @@ class MembershipService:
             return {'success': False, 'error': 'effective_date must be YYYY-MM-DD'}
         if eff > today:
             return {'success': False, 'error': 'effective_date cannot be in the future'}
-        note = (payload.get('note') or '').strip()
+        note = _text(payload.get('note'))
         if not note:
             return {'success': False, 'error': 'A note explaining the correction is required'}
         if not self.repo.get_customer(customer_sid):
@@ -751,7 +802,7 @@ class MembershipService:
         try:
             out = self.repo.add_correction(customer_sid, tier, eff, note, user,
                                            int(supersedes) if supersedes is not None else None)
-        except ValueError as e:
+        except (TypeError, ValueError) as e:
             return {'success': False, 'error': str(e)}
         return {'success': True, **out}
 
@@ -764,14 +815,14 @@ class MembershipService:
         tier = normalize_tier(payload.get('tier'))
         if tier not in VIP_TIERS:
             return {'success': False, 'error': 'tier must be GOLD or DIAMOND'}
-        granted_by = (payload.get('granted_by') or '').strip()
-        reason = (payload.get('reason') or '').strip()
+        granted_by = _text(payload.get('granted_by'))
+        reason = _text(payload.get('reason'))
         if not granted_by or not reason:
             return {'success': False, 'error': 'granted_by and reason are required'}
         until = payload.get('valid_until')
         try:
             until = date.fromisoformat(until) if until else None
-        except ValueError:
+        except (TypeError, ValueError):
             return {'success': False, 'error': 'valid_until must be YYYY-MM-DD'}
         if until is not None and until < today:
             return {'success': False, 'error': 'valid_until is in the past'}
@@ -803,9 +854,10 @@ class MembershipService:
             if k not in payload:
                 return {'success': False, 'error': f'Missing field: {k}'}
             try:
-                values[k] = float(payload[k]) if k == 'usd_vnd_rate' else int(payload[k])
+                values[k] = float(payload[k]) if k == 'usd_vnd_rate' else _whole(payload[k])
             except (TypeError, ValueError):
-                return {'success': False, 'error': f'{k} must be a number'}
+                return {'success': False, 'error': f'{k} must be a number'
+                        + ('' if k == 'usd_vnd_rate' else ' with no decimals')}
             if values[k] <= 0 and k != 'review_notice_days':
                 return {'success': False, 'error': f'{k} must be greater than 0'}
         if not 0 <= values['review_notice_days'] <= 180:
@@ -820,6 +872,8 @@ class MembershipService:
         raw = payload.get('it_recipients') or []
         if isinstance(raw, str):
             raw = re.split(r'[,;\s]+', raw)
+        if not isinstance(raw, list) or not all(isinstance(a, str) for a in raw):
+            return {'success': False, 'error': 'it_recipients must be a list of email addresses'}
         recipients = list(dict.fromkeys(a.strip().lower() for a in raw if a and a.strip()))
         bad = [a for a in recipients if not _EMAIL_RE.match(a)]
         if bad:

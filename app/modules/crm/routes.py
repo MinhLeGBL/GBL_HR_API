@@ -134,9 +134,6 @@ def update_config():
 def get_membership_year():
     year = request.args.get('year', type=int)
     try:
-        if year is None:
-            from app.modules.membership.service import local_today
-            year = local_today().year
         result = crm_service.get_membership_year(year)
     except Exception as e:
         return jsonify({'success': False, 'error': str(e)}), 500

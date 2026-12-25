@@ -330,6 +330,33 @@ Customer IDs go out as strings, because they exceed JavaScript's safe integers.
   Gold exception no longer hides an older, still-valid Diamond one. This holds
   in the nightly check, the customer dialog and the one-customer re-check.
 
+### Review fixes, round 2 (PR #95)
+
+- **A stuck IT email blocks nothing.** `recover_stuck_emails` handles each
+  email on its own (a failure is logged and counted as `failed`; that email
+  stays `sending` and is retried), and `send_it_email` goes ahead if recovery
+  itself fails. A renewal, extension or review move with no new Valid from (its
+  Valid from no longer parses) is left out of the email; the nightly check
+  closes it or raises a missing Valid from. `finish_email` never stores an
+  empty Valid from.
+- **A rejection lasts 12 months** (`DECLINE_DAYS = 365`). After that the same
+  finding reopens the alert, and `declined_upgrades` (now given `today`) stops
+  hiding the upgrade. Before, a Member or untiered customer, whose fingerprint
+  never changes, could never be flagged for that tier again once rejected.
+  Other user closures (dismissed, sent to IT, review moved) never expire.
+- **Sync now answers with an error status** when the run failed: `run_daily`
+  puts the first failure's `code` and `error` at the top (`NO_BACKFILL` 409,
+  `SYNC_FAILED` 502, `EVALUATE_FAILED` 500); the details stay under `sync` and
+  `evaluate`.
+- **Wrong-typed fields give a 400, not a 500**: text fields that are not text
+  read as blank, `valid_until` that is not a string is refused,
+  `it_recipients` must be a list of strings (or one string), and the whole-
+  number settings refuse decimals (`5000.5` used to be stored as 5000).
+- **January's "from" tier**: each row of the year view carries
+  `prev_year_tier`, the tier at 31 Dec of the year before when known.
+- `MembershipService.get_year(year=None)` defaults to the local year, so the
+  CRM route no longer imports the membership module's internal clock helper.
+
 ### ⚠ Deploy
 
 This release adds tables, and the backfill must run before the first sync:

@@ -234,8 +234,8 @@ class TestApplyFindings:
     @patch(PG)
     def test_refreshes_open_and_never_reraises_dismissed(self, mock_pg):
         fp_a, fp_b = 'DOWNGRADE:MEMBER:GOLD:01-Dec-25', 'RENEW:GOLD:GOLD:01-Nov-25'
-        conn, cur = _conn(fetchall=[(10, 1, fp_a, 'waiting', 'GOLD', None),
-                                    (11, 2, fp_b, 'dismissed', 'GOLD', None)])
+        conn, cur = _conn(fetchall=[(10, 1, fp_a, 'waiting', 'GOLD', None, None),
+                                    (11, 2, fp_b, 'dismissed', 'GOLD', None, None)])
         mock_pg.return_value = conn
         out = MembershipRepository().apply_findings(
             [self._finding(1, fp_a), self._finding(2, fp_b)], {}, date(2026, 12, 25))
@@ -249,7 +249,7 @@ class TestApplyFindings:
     ])
     @patch(PG)
     def test_resolves_alert_no_longer_found(self, mock_pg, now, resolution):
-        conn, cur = _conn(fetchall=[(10, 1, 'DOWNGRADE:MEMBER:GOLD:01-Dec-25', 'open', 'GOLD', None)])
+        conn, cur = _conn(fetchall=[(10, 1, 'DOWNGRADE:MEMBER:GOLD:01-Dec-25', 'open', 'GOLD', None, None)])
         mock_pg.return_value = conn
         out = MembershipRepository().apply_findings([], {1: now}, date(2026, 12, 25))
         assert out['resolved'] == 1
@@ -257,7 +257,7 @@ class TestApplyFindings:
 
     @patch(PG)
     def test_corrected_undated_change_resolves_as_date_set(self, mock_pg):
-        conn, cur = _conn(fetchall=[(10, 1, 'UNDATED_CHANGE:GOLD:GOLD:01-Apr-24:77', 'open', 'GOLD', None)])
+        conn, cur = _conn(fetchall=[(10, 1, 'UNDATED_CHANGE:GOLD:GOLD:01-Apr-24:77', 'open', 'GOLD', None, None)])
         mock_pg.return_value = conn
         MembershipRepository().apply_findings([], {1: {'tier': 'GOLD', 'valid_from_raw': '01-Apr-24'}},
                                               date(2026, 12, 25))
@@ -265,7 +265,7 @@ class TestApplyFindings:
 
     @patch(PG)
     def test_already_closed_alert_is_left_alone(self, mock_pg):
-        conn, cur = _conn(fetchall=[(10, 1, 'DOWNGRADE:MEMBER:GOLD:01-Dec-25', 'resolved', 'GOLD', None)])
+        conn, cur = _conn(fetchall=[(10, 1, 'DOWNGRADE:MEMBER:GOLD:01-Dec-25', 'resolved', 'GOLD', None, None)])
         mock_pg.return_value = conn
         assert MembershipRepository().apply_findings([], {}, date(2026, 12, 25))['resolved'] == 0
 

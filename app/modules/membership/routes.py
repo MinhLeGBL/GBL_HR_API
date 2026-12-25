@@ -21,7 +21,8 @@ def _user() -> str:
 
 
 _ERROR_STATUS = {'NOT_FOUND': 404, 'QUEUE_CHANGED': 409, 'SEND_FAILED': 502,
-                 'MAIL_NOT_READY': 409, 'NO_BACKFILL': 409}
+                 'MAIL_NOT_READY': 409, 'NO_BACKFILL': 409, 'SYNC_FAILED': 502,
+                 'EVALUATE_FAILED': 500}
 
 
 def _respond(result, ok=200):
@@ -48,7 +49,7 @@ def status():
 @section_required(SECTION)
 def sync_now():
     """Sync tiers from Retail Pro, then re-check the policy."""
-    return _guard(lambda: jsonify(membership_service.run_daily(triggered_by=_user())))
+    return _guard(lambda: _respond(membership_service.run_daily(triggered_by=_user())))
 
 
 @membership_bp.route('/changes', methods=['GET'])

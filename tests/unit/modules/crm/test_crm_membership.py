@@ -62,9 +62,9 @@ class TestRoutes:
     @patch(SERVICE_PATH)
     def test_year_defaults_to_local_current_year(self, svc, client):
         svc.get_membership_year.return_value = {'success': True}
-        with patch('app.modules.membership.service.local_today', return_value=date(2026, 12, 25)):
-            client.get('/api/v1/crm/membership', headers=HEADERS)
-        svc.get_membership_year.assert_called_once_with(2026)
+        client.get('/api/v1/crm/membership', headers=HEADERS)
+        # The membership service fills in the local year (MembershipService.get_year).
+        svc.get_membership_year.assert_called_once_with(None)
 
     @pytest.mark.parametrize('code,status', [('INVALID_YEAR', 400), ('NOT_TRACKED', 503)])
     @patch(SERVICE_PATH)

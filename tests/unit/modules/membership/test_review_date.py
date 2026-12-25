@@ -239,7 +239,7 @@ class TestRepository:
 
     @patch(PG)
     def test_nightly_check_never_closes_a_queued_move(self, mock_pg):
-        conn, cur = _conn(fetchall=[(50, 7, 'REVIEW_MOVED:2027-03-01:2026122509', 'approved', 'GOLD', None)])
+        conn, cur = _conn(fetchall=[(50, 7, 'REVIEW_MOVED:2027-03-01:2026122509', 'approved', 'GOLD', None, None)])
         mock_pg.return_value = conn
         assert MembershipRepository().apply_findings([], {}, TODAY)['resolved'] == 0
 

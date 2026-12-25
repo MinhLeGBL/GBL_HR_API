@@ -16,7 +16,7 @@ PostgreSQL (owned by this module):
                          rejected upgrade/downgrade, until Retail Pro catches up
 """
 import json
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.core.database import get_oracle_connection, get_postgres_connection
@@ -44,6 +44,10 @@ QUEUED_STATUSES = ('approved', 'rejected')
 # A closed alert whose finding comes back is raised again only when the system
 # closed it (the condition went away), never after a user's decision.
 _REOPENABLE = ('no_longer_applies', 'tier_updated', 'date_set')
+# A user's rejection lasts this long. A customer whose fingerprint never moves
+# (a Member or untiered customer: no membership year, no Valid from to renew)
+# would otherwise never be flagged for that tier again.
+DECLINE_DAYS = 365
 # Statuses the nightly check may still close: anything not yet final.
 _LIVE_STATUSES = ('open', 'approved', 'rejected', 'waiting')
 _IT_EMAIL_COLUMNS = ('id', 'created_at', 'created_by', 'recipients', 'subject', 'status',
@@ -58,6 +62,14 @@ def _rows(cur, columns=None) -> List[Dict[str, Any]]:
     cols = columns or [d[0] for d in cur.description]
     return [dict(zip(cols, r)) for r in cur.fetchall()]
 
+
+
+def _expired(resolved_at: Optional[datetime], today: date) -> bool:
+    """True when a rejection resolved at ``resolved_at`` is DECLINE_DAYS old."""
+    if resolved_at is None:
+        return False
+    d = resolved_at.date() if isinstance(resolved_at, datetime) else resolved_at
+    return d <= today - timedelta(days=DECLINE_DAYS)
 
 class MembershipRepository:
 
@@ -464,12 +476,15 @@ class MembershipRepository:
             cur = conn.cursor()
             cur.execute('SELECT pg_advisory_xact_lock(%s)', (_SYNC_LOCK_KEY + 1,))
             cur.execute("""
-                SELECT id, customer_sid, fingerprint, status, current_tier, resolution
+                SELECT id, customer_sid, fingerprint, status, current_tier, resolution, resolved_at
                 FROM membership_alerts
                 WHERE %s::bigint IS NULL OR customer_sid = %s
             """, (customer_sid, customer_sid))
-            existing = {(int(sid), fp): (aid, status, cur_tier, resolution)
-                        for aid, sid, fp, status, cur_tier, resolution in cur.fetchall()}
+            existing, expired = {}, set()
+            for aid, sid, fp, status, cur_tier, resolution, resolved_at in cur.fetchall():
+                existing[(int(sid), fp)] = (aid, status, cur_tier, resolution)
+                if resolution == 'rejected' and _expired(resolved_at, today):
+                    expired.add(aid)
             created = resolved = refreshed = reopened = 0
             # A customer with a moved review date waiting to be sent has that one
             # item in the pile; their findings wait for the re-check after the
@@ -486,9 +501,10 @@ class MembershipRepository:
                         cur.execute('UPDATE membership_alerts SET evidence = %s WHERE id = %s',
                                     (json.dumps(f['evidence']), aid))
                         refreshed += 1
-                    elif status == 'resolved' and resolution in _REOPENABLE:
+                    elif status == 'resolved' and (resolution in _REOPENABLE or aid in expired):
                         # The condition came back (an exception expired, spend
-                        # changed): raise it again, as a fresh alert.
+                        # changed), or a user's rejection is over DECLINE_DAYS
+                        # old: raise it again, as a fresh alert.
                         cur.execute("""
                             UPDATE membership_alerts
                             SET status = %s, resolution = NULL, resolved_at = NULL,
@@ -782,6 +798,8 @@ class MembershipRepository:
                             new_valid_from = %s, updated_by = %s, updated_at = NOW()
                         WHERE id = %s
                     """, (resolution, it['new_valid_from'], user, it['alert_id']))
+                    if not it.get('new_valid_from'):
+                        continue    # nothing to hold (never queued so; kept safe for old rows)
                     cur.execute("""
                         INSERT INTO membership_valid_from_overrides
                             (customer_sid, valid_from, previous_raw, alert_id, created_by)
@@ -853,19 +871,22 @@ class MembershipRepository:
                 r['items'] = json.loads(r['items'])
         return rows
 
-    def declined_upgrades(self, customer_sid: Optional[int] = None) -> set:
+    def declined_upgrades(self, customer_sid: Optional[int] = None,
+                          today: Optional[date] = None) -> set:
         """(customer_sid, fingerprint) of UPGRADE alerts a user rejected that
-        closed at once (nothing to move): the review checks must not keep
-        hiding behind them."""
+        closed at once (nothing to move), within the last DECLINE_DAYS: the
+        review checks must not keep hiding behind them. An older rejection is
+        over (apply_findings reopens it), so it is not returned."""
+        today = today or date.today()
         conn = get_postgres_connection()
         try:
             cur = conn.cursor()
             cur.execute("""
-                SELECT customer_sid, fingerprint FROM membership_alerts
+                SELECT customer_sid, fingerprint, resolved_at FROM membership_alerts
                 WHERE kind = 'UPGRADE' AND status = 'resolved' AND resolution = 'rejected'
                   AND (%s::bigint IS NULL OR customer_sid = %s)
             """, (customer_sid, customer_sid))
-            out = {(int(sid), fp) for sid, fp in cur.fetchall()}
+            out = {(int(sid), fp) for sid, fp, at in cur.fetchall() if not _expired(at, today)}
             cur.close()
         finally:
             conn.close()

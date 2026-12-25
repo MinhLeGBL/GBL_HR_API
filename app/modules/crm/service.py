@@ -412,7 +412,8 @@ class CRMService:
     # Membership tiers — owned by the membership module since crm 1.3.0;
     # the CRM card reads through it (lazy import, per the import rules).
     # ------------------------------------------------------------------
-    def get_membership_year(self, year: int) -> Dict[str, Any]:
+    def get_membership_year(self, year: Optional[int] = None) -> Dict[str, Any]:
+        """``year`` defaults to the current year, by the membership module's clock."""
         from app.modules.membership import MembershipService
         return MembershipService().get_year(year)
 

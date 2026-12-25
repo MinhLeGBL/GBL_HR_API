@@ -144,7 +144,7 @@ class TestUnrecordedSend:
              'sent_at': datetime(2026, 12, 25, 10, 0)},
             {'id': 56, 'created_by': 'v', 'items': [], 'result': None, 'sent_at': None},
         ]
-        assert svc.recover_stuck_emails() == {'finished': 1, 'requeued': 1}
+        assert svc.recover_stuck_emails() == {'finished': 1, 'requeued': 1, 'failed': 0}
         svc.repo.finish_email.assert_called_once_with(55, items, 'u', 'sent to 1')
         assert svc.repo.fail_email.call_args[0][0] == 56
 
@@ -176,7 +176,7 @@ class TestFindingsReturn:
     @patch(PG)
     def test_reopens_what_the_system_closed(self, mock_pg, resolution):
         fp = 'DOWNGRADE:GOLD:DIAMOND:2025-12-01'
-        conn, cur = _conn(fetchall=[(10, 1, fp, 'resolved', 'DIAMOND', resolution)])
+        conn, cur = _conn(fetchall=[(10, 1, fp, 'resolved', 'DIAMOND', resolution, None)])
         mock_pg.return_value = conn
         out = MembershipRepository().apply_findings([self._finding(fp)], {}, TODAY)
         assert out == {'created': 0, 'resolved': 0, 'refreshed': 0, 'reopened': 1}
@@ -187,7 +187,7 @@ class TestFindingsReturn:
     @patch(PG)
     def test_reopened_renewal_is_approved_again(self, mock_pg):
         fp = 'RENEW:GOLD:GOLD:2025-12-01'
-        conn, cur = _conn(fetchall=[(10, 1, fp, 'resolved', 'GOLD', 'no_longer_applies')])
+        conn, cur = _conn(fetchall=[(10, 1, fp, 'resolved', 'GOLD', 'no_longer_applies', None)])
         mock_pg.return_value = conn
         MembershipRepository().apply_findings([self._finding(fp, kind='RENEW')], {}, TODAY)
         params = cur.execute.call_args_list[-1][0][1]
@@ -200,7 +200,7 @@ class TestFindingsReturn:
     @patch(PG)
     def test_never_reraises_a_user_decision(self, mock_pg, status, resolution):
         fp = 'DOWNGRADE:GOLD:DIAMOND:2025-12-01'
-        conn, cur = _conn(fetchall=[(10, 1, fp, status, 'DIAMOND', resolution)])
+        conn, cur = _conn(fetchall=[(10, 1, fp, status, 'DIAMOND', resolution, None)])
         mock_pg.return_value = conn
         out = MembershipRepository().apply_findings([self._finding(fp)], {}, TODAY)
         assert out == {'created': 0, 'resolved': 0, 'refreshed': 0, 'reopened': 0}
@@ -224,9 +224,9 @@ class TestFindingsReturn:
 
     @patch(PG)
     def test_declined_upgrades_query(self, mock_pg):
-        conn, cur = _conn(fetchall=[(1, 'UPGRADE:DIAMOND:GOLD:2025-12-01')])
+        conn, cur = _conn(fetchall=[(1, 'UPGRADE:DIAMOND:GOLD:2025-12-01', datetime(2026, 12, 1))])
         mock_pg.return_value = conn
-        assert MembershipRepository().declined_upgrades() == {(1, 'UPGRADE:DIAMOND:GOLD:2025-12-01')}
+        assert MembershipRepository().declined_upgrades(today=TODAY) == {(1, 'UPGRADE:DIAMOND:GOLD:2025-12-01')}
         assert "resolution = 'rejected'" in _sqls(cur)[0]
 
 
@@ -262,7 +262,7 @@ class TestOneItemPerCustomer:
     @patch(PG)
     def test_no_alert_raised_beside_a_queued_move(self, mock_pg):
         move_fp = 'REVIEW_MOVED:2027-06-01:2026122510'
-        conn, cur = _conn(fetchall=[(50, 7, move_fp, 'approved', 'GOLD', None)])
+        conn, cur = _conn(fetchall=[(50, 7, move_fp, 'approved', 'GOLD', None, None)])
         mock_pg.return_value = conn
         f = {'customer_sid': 7, 'fingerprint': 'UPGRADE:DIAMOND:GOLD:2026-03-01', 'kind': 'UPGRADE',
              'current_tier': 'GOLD', 'target_tier': 'DIAMOND', 'approval_required': False, 'evidence': {}}
@@ -271,7 +271,7 @@ class TestOneItemPerCustomer:
 
     @patch(PG)
     def test_others_are_still_raised(self, mock_pg):
-        conn, cur = _conn(fetchall=[(50, 7, 'REVIEW_MOVED:2027-06-01:x', 'approved', 'GOLD', None)])
+        conn, cur = _conn(fetchall=[(50, 7, 'REVIEW_MOVED:2027-06-01:x', 'approved', 'GOLD', None, None)])
         mock_pg.return_value = conn
         f = {'customer_sid': 8, 'fingerprint': 'UPGRADE:GOLD:-:-', 'kind': 'UPGRADE',
              'current_tier': None, 'target_tier': 'GOLD', 'approval_required': False, 'evidence': {}}

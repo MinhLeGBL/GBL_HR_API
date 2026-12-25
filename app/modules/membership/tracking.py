@@ -186,6 +186,9 @@ def build_year_view(year: int,
         prev_tier, prev_known = None, False
         if evs:
             prev_tier, prev_known, _ = tier_as_of(evs, date(year, 1, 1) - timedelta(days=1))
+        # The tier at the end of last year, when known: January's change is
+        # measured against it, so its "from" tier is this.
+        prev_year_tier = prev_tier if prev_known else None
         changes: List[Optional[str]] = []
         for m in range(1, 13):
             as_of = as_of_by_month[m]
@@ -220,6 +223,7 @@ def build_year_view(year: int,
             'known':         known_flags,
             'estimated':     estimated_flags,
             'changes':       changes,
+            'prev_year_tier': prev_year_tier,
             'revenue':       [int(cust_spend.get(m, {}).get('revenue', 0)) for m in range(1, 13)],
             'invoices':      [int(cust_spend.get(m, {}).get('invoices', 0)) for m in range(1, 13)],
         })
