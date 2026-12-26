@@ -18,7 +18,7 @@ _QUERIES = {
     if n.isupper() and isinstance(getattr(CRMQueries, n), str)
 }
 
-# Queries that carry no revenue at all (phone lookup) — exempt from the
+# Queries that carry no revenue at all (phone lookup, membership tiers) — exempt from the
 # revenue-shape assertions.
 _NO_REVENUE = {'CUSTOMER_PHONE'}
 
