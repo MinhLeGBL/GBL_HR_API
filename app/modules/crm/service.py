@@ -409,6 +409,19 @@ class CRMService:
         return {'success': True, 'config': config}
 
     # ------------------------------------------------------------------
+    # Membership tiers — owned by the membership module since crm 1.3.0;
+    # the CRM card reads through it (lazy import, per the import rules).
+    # ------------------------------------------------------------------
+    def get_membership_year(self, year: Optional[int] = None) -> Dict[str, Any]:
+        """``year`` defaults to the current year, by the membership module's clock."""
+        from app.modules.membership import MembershipService
+        return MembershipService().get_year(year)
+
+    def get_membership_history(self, customer_sid: int) -> Dict[str, Any]:
+        from app.modules.membership import MembershipService
+        return MembershipService().get_history(customer_sid)
+
+    # ------------------------------------------------------------------
     # Database initialization (called by scripts/database/init_db.py)
     # ------------------------------------------------------------------
     def init_database(self) -> Dict[str, Any]:

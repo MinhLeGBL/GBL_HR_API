@@ -33,6 +33,7 @@ from app.modules.dashboard.service import DashboardService
 from app.modules.commission.service import CommissionSettingsService, CommissionStoreSettingsService, CommissionRevenueService
 from app.modules.bathroom.service import BathroomService
 from app.modules.crm.service import CRMService
+from app.modules.membership.service import MembershipService
 from app.modules.handcarry.service import HandCarryService
 from app.modules.account_payable.service import AccountPayableService
 from app.modules.reports.service import ReportsService
@@ -62,6 +63,8 @@ INIT_STEPS = [
      BathroomService().init_database),
     ('CRM (customer scores, segment snapshots)',
      CRMService().init_database),
+    ('Membership (membership_history, alerts, exceptions, settings)',
+     MembershipService().init_database),
     ('Hand-carry catalog (rps.carrier_item extended schema)',
      HandCarryService().init_database),
     ('Account Payable (payable_reconciliations, payable_item_custom_rates)',

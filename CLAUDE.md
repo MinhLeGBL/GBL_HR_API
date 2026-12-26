@@ -24,6 +24,7 @@ app/
     account_payable/       # Account payable — draft assignments + Calculate snapshots
     reports/               # Read-only Oracle reports (two-period sale comparison)
     custom_reports/        # Self-service query engine (sales / imports / sell-through) + size-by-brand-season
+    membership/            # Membership tier tracking + policy alerts (Management > Membership)
   main.py                  # Flask app factory, blueprint registration
 config/                    # Environment-based settings (database.py, settings.py)
 scripts/                   # Operational scripts
@@ -47,7 +48,8 @@ tests/                     # Mirrors module structure
 | `modules/dashboard` | `dashboard_bp` | `/api/v1/dashboard` | `DashboardService` | Dashboard config, widget data |
 | `modules/health` | `health_bp` | `/api/v1/health` | — | API + database health checks |
 | `modules/bathroom` | `bathroom_bp` | `/api/v1/bathroom` | `BathroomService` | Product catalog, price data import (Dolomite, Valsir, Paffoni) |
-| `modules/crm` | `crm_bp` | `/api/v1/crm` | `CRMService` | Customer RFM scoring + 7-segment classification (luxury hybrid) |
+| `modules/crm` | `crm_bp` | `/api/v1/crm` | `CRMService` | Customer RFM scoring + 7-segment classification (luxury hybrid); the Membership Status card reads `/crm/membership*` through `MembershipService` (v1.3.0) |
+| `modules/membership` | `membership_bp` | `/api/v1/membership` | `MembershipService` | Management → Membership (section `MEMBERSHIP`): append-only tier history of `CUSTOMER.INFO1` (daily sync, backfill, corrections) + policy checks that raise alerts for IT to act on in Retail Pro. Never writes to Oracle (v1.0.0) |
 | `modules/handcarry` | `handcarry_bp` | `/api/v1/handcarry` | `HandCarryService` | Hand-carry UPC list (rps.carrier_item) — list / bulk import / edit / delete |
 | `modules/account_payable` | `account_payable_bp` | `/api/v1/account-payable` | `AccountPayableService` | Charge-account payable: payments are mapped to bills as drafts; `POST /calculate` replays everything in date order and writes a snapshot that the overview and commission release read (v3.0.0) |
 | `modules/reports` | `reports_bp` | `/api/v1/reports` | `ReportsService` | Read-only Oracle reports — two-period sale comparison (revenue/bills/avg + new-vs-returning), CR #78 |
@@ -81,6 +83,7 @@ tests/                     # Mirrors module structure
 
 4. **Current cross-module dependencies:**
    - `core.auth.service` → `modules.permissions.service` (lazy import in `authenticate()`)
+   - `modules.crm.service` → `modules.membership` (lazy import, Membership Status card)
 
 ## Adding a New Module
 
