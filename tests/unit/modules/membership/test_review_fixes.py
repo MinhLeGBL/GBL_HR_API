@@ -18,7 +18,7 @@ import pytest
 
 from app.core.mail import DryRunMailer
 from app.modules.membership.repository import MembershipRepository
-from app.modules.membership.rules import (DEFAULT_SETTINGS, evaluate_customer, fingerprint,
+from app.modules.membership.rules import (DEFAULT_SETTINGS, evaluate_customer,
                                           strongest_exception)
 from app.modules.membership.service import MembershipService
 
@@ -217,7 +217,7 @@ class TestFindingsReturn:
         cust = {'customer_sid': 1, 'tier': 'GOLD', 'valid_from_raw': '2025-12-01'}
         bills = [{'bill_date': date(2026, 11, 1), 'amount': 12000, 'doc_no': 1, 'store_code': 'S'}]
         upgrade = evaluate_customer(cust, bills, USD, TODAY)[0]
-        declined = {(1, fingerprint(cust, upgrade))}
+        declined = {(1, upgrade['target_tier'])}   # (customer, tier) since review 3
         out = svc._findings(1, cust, bills, USD, TODAY, None, declined)
         assert [f['kind'] for f in out] == ['RENEW']
         assert [f['kind'] for f in svc._findings(1, cust, bills, USD, TODAY, None, set())] == ['UPGRADE']

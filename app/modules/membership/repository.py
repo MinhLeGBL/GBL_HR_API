@@ -71,6 +71,20 @@ def _expired(resolved_at: Optional[datetime], today: date) -> bool:
     d = resolved_at.date() if isinstance(resolved_at, datetime) else resolved_at
     return d <= today - timedelta(days=DECLINE_DAYS)
 
+class SyncLooksWrong(RuntimeError):
+    """Retail Pro returned no customers, or far fewer than last time: the sync
+    is refused rather than empty membership_customers (which would close every
+    live alert in the next check)."""
+
+
+class HistoryNotEmpty(RuntimeError):
+    """The backfill found history already recorded, under the lock."""
+
+
+# A sync must bring back at least this share of the customers held now.
+SYNC_MIN_SHARE = 0.5
+
+
 class MembershipRepository:
 
     # ==================================================================
@@ -159,6 +173,13 @@ class MembershipRepository:
                 ORDER BY customer_sid, effective_date DESC, id DESC
             """)
             latest = {int(sid): tier for sid, tier in cur.fetchall()}
+            cur.execute('SELECT COUNT(*) FROM membership_customers')
+            held = cur.fetchone()[0]
+            if held and len(current) < held * SYNC_MIN_SHARE:
+                raise SyncLooksWrong(
+                    f'Retail Pro returned {len(current):,} customers, but {held:,} are held: '
+                    'the sync was refused and nothing was changed. Check the Oracle connection '
+                    'and run Sync now again.')
             events = diff_tiers(current, latest, effective_date, source=source)
             if events:
                 cur.executemany("""
@@ -186,13 +207,20 @@ class MembershipRepository:
             conn.close()
 
     def insert_backfill_events(self, events: List[Dict[str, Any]]) -> int:
-        """Append reconstructed historical events (backfill script)."""
+        """Append reconstructed historical events (backfill script). Refuses
+        (HistoryNotEmpty) if any history exists, checked under the lock, so two
+        runs at once cannot both write."""
         if not events:
             return 0
         conn = get_postgres_connection()
         try:
             cur = conn.cursor()
             cur.execute('SELECT pg_advisory_xact_lock(%s)', (_SYNC_LOCK_KEY,))
+            cur.execute('SELECT COUNT(*) FROM membership_history')
+            existing = cur.fetchone()[0]
+            if existing:
+                raise HistoryNotEmpty(
+                    f'membership_history already holds {existing:,} rows — refusing to backfill.')
             cur.executemany("""
                 INSERT INTO membership_history
                     (customer_sid, old_tier, new_tier, effective_date,
@@ -873,20 +901,22 @@ class MembershipRepository:
 
     def declined_upgrades(self, customer_sid: Optional[int] = None,
                           today: Optional[date] = None) -> set:
-        """(customer_sid, fingerprint) of UPGRADE alerts a user rejected that
-        closed at once (nothing to move), within the last DECLINE_DAYS: the
-        review checks must not keep hiding behind them. An older rejection is
-        over (apply_findings reopens it), so it is not returned."""
+        """(customer_sid, target_tier) of UPGRADE alerts a user rejected, closed
+        within the last DECLINE_DAYS: an upgrade to that tier is not raised again
+        for the 12 months. Keyed on the target, not the fingerprint, because a
+        rejection sent to IT moves the Valid from, which changes the fingerprint
+        while the same bills still qualify (PR #95 review 3). An older rejection
+        is over, so it is not returned."""
         today = today or date.today()
         conn = get_postgres_connection()
         try:
             cur = conn.cursor()
             cur.execute("""
-                SELECT customer_sid, fingerprint, resolved_at FROM membership_alerts
+                SELECT customer_sid, target_tier, resolved_at FROM membership_alerts
                 WHERE kind = 'UPGRADE' AND status = 'resolved' AND resolution = 'rejected'
                   AND (%s::bigint IS NULL OR customer_sid = %s)
             """, (customer_sid, customer_sid))
-            out = {(int(sid), fp) for sid, fp, at in cur.fetchall() if not _expired(at, today)}
+            out = {(int(sid), tier) for sid, tier, at in cur.fetchall() if not _expired(at, today)}
             cur.close()
         finally:
             conn.close()

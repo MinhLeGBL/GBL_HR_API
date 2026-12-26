@@ -86,7 +86,7 @@ class TestDailyRun:
         svc.evaluate(today=TODAY)
         (f,) = svc.repo.apply_findings.call_args[0][0]
         assert f['kind'] == 'UNDATED_CHANGE' and f['customer_sid'] == 1
-        assert f['fingerprint'] == 'UNDATED_CHANGE:GOLD:GOLD:2026-06-01:77'
+        assert f['fingerprint'] == 'UNDATED_CHANGE:77'      # the entry only (review 3)
         assert f['evidence']['known_since'] == '2023-12-06'
 
     def test_evaluate_applies_exception(self, svc):

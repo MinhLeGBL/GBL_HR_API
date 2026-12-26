@@ -151,6 +151,10 @@ def workbook(sections: Dict[str, List[Dict[str, Any]]]) -> bytes:
             for cell in row:
                 if isinstance(cell.value, date):
                     cell.number_format = _DATE_FMT
+                elif isinstance(cell.value, str) and cell.value.startswith('='):
+                    # openpyxl stores text starting with '=' as a formula: a
+                    # reason like '=> keep gold' would corrupt IT's file.
+                    cell.data_type = 's'
         ws.freeze_panes = 'A2'
         for col, width in zip('ABCDEFGHIJ', (5, 14, 30, 14, 12, 12, 16, 16, 24, 30)):
             ws.column_dimensions[col].width = width

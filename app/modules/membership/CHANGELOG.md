@@ -357,6 +357,37 @@ Customer IDs go out as strings, because they exceed JavaScript's safe integers.
 - `MembershipService.get_year(year=None)` defaults to the local year, so the
   CRM route no longer imports the membership module's internal clock helper.
 
+### Review fixes, round 3 (PR #95)
+
+- **A rejected upgrade holds for 12 months.** `declined_upgrades` returns
+  `(customer_sid, target_tier)` and the check skips an upgrade to that tier.
+  It used to match the fingerprint, which includes the Valid from: rejecting
+  an upgrade found after the review date moves the Valid from to the latest
+  anniversary, the same bills still fall in the new year, and the upgrade came
+  back as a new alert the morning after the email. An upgrade to a different
+  tier is still raised.
+- **Text starting with `=` stays text in the IT workbook.** openpyxl stores it
+  as a formula, so a reason like `=> keep gold` corrupted IT's file.
+- **A sync that loses most customers is refused** (`SYNC_REFUSED`, 502):
+  `record_sync` checks, under the lock, that Retail Pro returned at least half
+  of the customers held (`SYNC_MIN_SHARE`). An empty result used to empty
+  `membership_customers`, and the next check closed every live alert as
+  `tier_updated`. The daily run still checks on the tiers held.
+- **UNDATED_CHANGE alerts are keyed on the history entry only**
+  (`UNDATED_CHANGE:<event id>`, `rules.undated_key`). The customer's tier and
+  Valid from were in the key, so a later renewal or tier change closed the alert
+  as `date_set` without any date being set, and reopened a dismissed one. On a
+  database with such alerts, the first check after this release swaps each one
+  for its new key once (none in production: the module is not deployed yet).
+- **The exchange rate must be a finite number below 1e10** (the column is
+  NUMERIC(12,2)); `NaN` made every threshold NaN, so nobody qualified for
+  anything. The whole-number settings refuse values past the INTEGER range.
+- **The backfill checks for history under the lock**
+  (`insert_backfill_events` raises `HistoryNotEmpty`), so two runs at once
+  cannot both write.
+- CI: the `crm` path filter includes `app/modules/membership/**`, since the
+  CRM card's tests run through `MembershipService`.
+
 ### ⚠ Deploy
 
 This release adds tables, and the backfill must run before the first sync:

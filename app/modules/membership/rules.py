@@ -375,6 +375,16 @@ def undated_finding(customer: Dict[str, Any], event: Dict[str, Any],
     }
 
 
+def undated_key(event: Dict[str, Any]) -> str:
+    """
+    Identity of an UNDATED_CHANGE alert: the history entry it is about, and
+    nothing else. Unlike ``fingerprint`` it leaves out the customer's tier and
+    Valid from, so a later renewal or tier change does not close the alert as
+    'date_set' (nobody set a date) or undo a dismissal (PR #95 review 3).
+    """
+    return f"UNDATED_CHANGE:{event['id']}"
+
+
 def fingerprint(customer: Dict[str, Any], f: Dict[str, Any]) -> str:
     """
     Identity of a finding for de-duplication. An alert with the same fingerprint

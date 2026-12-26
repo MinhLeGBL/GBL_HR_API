@@ -89,7 +89,7 @@ class TestHistoryWrites:
 
     @patch(PG)
     def test_record_sync_locks_appends_and_replaces(self, mock_pg):
-        conn, cur = _conn(fetchall=[(11, 'GOLD')])
+        conn, cur = _conn(fetchall=[(11, 'GOLD')], fetchone=(1,))
         mock_pg.return_value = conn
         current = [{'customer_sid': 11, 'cust_code': '1', 'name': 'A', 'tier': 'DIAMOND',
                     'valid_from_raw': None, 'active': True}]
@@ -106,7 +106,7 @@ class TestHistoryWrites:
 
     @patch(PG)
     def test_record_sync_no_change_appends_nothing(self, mock_pg):
-        conn, cur = _conn(fetchall=[(11, 'GOLD')])
+        conn, cur = _conn(fetchall=[(11, 'GOLD')], fetchone=(1,))
         mock_pg.return_value = conn
         current = [{'customer_sid': 11, 'cust_code': '1', 'name': 'A', 'tier': 'GOLD',
                     'valid_from_raw': None, 'active': True}]
@@ -115,7 +115,7 @@ class TestHistoryWrites:
 
     @patch(PG)
     def test_record_sync_rolls_back_on_error(self, mock_pg):
-        conn, cur = _conn(fetchall=[])
+        conn, cur = _conn(fetchall=[], fetchone=(0,))
         cur.executemany.side_effect = RuntimeError('boom')
         mock_pg.return_value = conn
         current = [{'customer_sid': 11, 'cust_code': '1', 'name': 'A', 'tier': 'GOLD',
@@ -127,7 +127,7 @@ class TestHistoryWrites:
 
     @patch(PG)
     def test_insert_backfill_writes_date_unknown(self, mock_pg):
-        conn, cur = _conn()
+        conn, cur = _conn(fetchone=(0,))
         cur.rowcount = 2
         mock_pg.return_value = conn
         base = {'customer_sid': 1, 'old_tier': None, 'new_tier': 'GOLD', 'effective_date': date(2026, 12, 25),

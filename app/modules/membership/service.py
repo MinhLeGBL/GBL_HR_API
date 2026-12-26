@@ -9,6 +9,7 @@ changes a tier itself: the Oracle account is read-only, and by the user's
 instruction the tool notifies, it does not automate.
 """
 import logging
+import math
 import re
 from collections import defaultdict
 from datetime import date, datetime, timedelta
@@ -17,12 +18,12 @@ from zoneinfo import ZoneInfo
 
 from app.core.database import get_postgres_connection
 from . import it_email
-from .repository import QUEUED_STATUSES, SETTING_KEYS, MembershipRepository
+from .repository import QUEUED_STATUSES, SETTING_KEYS, MembershipRepository, SyncLooksWrong
 from .rules import (DECISION_KINDS, DEFAULT_SETTINGS, VIP_TIERS, add_one_year, tier_progress,
                     evaluate_customer, fingerprint, latest_anniversary, minus_one_year,
                     strongest_exception,
                     qualified_tier, roll_valid_from, spend_window, thresholds_vnd,
-                    undated_finding, window_stats, YEAR_DAYS)
+                    undated_finding, undated_key, window_stats, YEAR_DAYS)
 from .tracking import build_year_view, classify_change, normalize_tier, parse_valid_from
 
 # Business dates are Vietnamese. The server and its timers run in UTC.
@@ -119,6 +120,21 @@ def _whole(v: Any) -> int:
     return int(v)
 
 
+def _rate(v: Any) -> float:
+    """The exchange rate from a request field: a finite number that fits the
+    column (NUMERIC(12,2)). 'NaN' would make every threshold NaN, so nobody
+    would qualify for anything; 'inf' overflows the column."""
+    if isinstance(v, bool):
+        raise TypeError('not a number')
+    out = float(v)
+    if not math.isfinite(out) or abs(out) >= 1e10:
+        raise ValueError('not a usable rate')
+    return out
+
+
+_MAX_WHOLE = 2_147_483_647      # INTEGER columns
+
+
 def bills_since(customers: List[Dict[str, Any]], today: date) -> date:
     """
     The earliest day any of these customers' spend window starts, and never
@@ -168,6 +184,9 @@ class MembershipService:
             current = self.repo.fetch_current_tiers()
             phones = self.repo.fetch_customer_phones()
             result = self.repo.record_sync(current, phones, today)
+        except SyncLooksWrong as e:
+            self.repo.log_run('sync', triggered_by, started, None, str(e))
+            return {'success': False, 'code': 'SYNC_REFUSED', 'error': str(e)}
         except Exception as e:
             self.repo.log_run('sync', triggered_by, started, None, str(e))
             raise
@@ -210,8 +229,7 @@ class MembershipService:
                 sid = int(ev['customer_sid'])
                 cust = customers.get(sid, {'tier': None, 'valid_from_raw': None})
                 f = undated_finding(cust, ev, _BACKUP_DATE)
-                findings.append({**f, 'customer_sid': sid,
-                                 'fingerprint': f"{fingerprint(cust, f)}:{ev['id']}"})
+                findings.append({**f, 'customer_sid': sid, 'fingerprint': undated_key(ev)})
             applied = self.repo.apply_findings(findings, customers, today)
         except Exception as e:
             self.repo.log_run('evaluate', triggered_by, started, None, str(e))
@@ -229,13 +247,14 @@ class MembershipService:
                   settings: Dict[str, Any], today: date, exception: Optional[Dict[str, Any]],
                   declined: set) -> List[Dict[str, Any]]:
         """
-        The policy findings for one customer, with fingerprints. When the
-        upgrade found was already rejected and closed (``declined``), the check
-        runs again without it, so the customer's review is not hidden for good.
+        The policy findings for one customer, with fingerprints. When an
+        upgrade to the tier found was rejected in the last 12 months
+        (``declined``: (customer_sid, target_tier)), the check runs again
+        without it, so neither the upgrade nor the hidden review is lost.
         """
         out = [{**f, 'customer_sid': sid, 'fingerprint': fingerprint(cust, f)}
                for f in evaluate_customer(cust, bills, settings, today, exception)]
-        if any(f['kind'] == 'UPGRADE' and (sid, f['fingerprint']) in declined for f in out):
+        if any(f['kind'] == 'UPGRADE' and (sid, f['target_tier']) in declined for f in out):
             out = [{**f, 'customer_sid': sid, 'fingerprint': fingerprint(cust, f)}
                    for f in evaluate_customer(cust, bills, settings, today, exception,
                                               skip_upgrade=True)]
@@ -721,8 +740,7 @@ class MembershipService:
                                   self.repo.declined_upgrades(customer_sid, today))
         for ev in self.repo.list_undated_events(customer_sid):
             f = undated_finding(cust, ev, _BACKUP_DATE)
-            findings.append({**f, 'customer_sid': customer_sid,
-                             'fingerprint': f"{fingerprint(cust, f)}:{ev['id']}"})
+            findings.append({**f, 'customer_sid': customer_sid, 'fingerprint': undated_key(ev)})
         applied = self.repo.apply_findings(findings, {customer_sid: cust}, today, customer_sid=customer_sid)
         return {'findings': [f['kind'] for f in findings], **applied}
 
@@ -854,8 +872,10 @@ class MembershipService:
             if k not in payload:
                 return {'success': False, 'error': f'Missing field: {k}'}
             try:
-                values[k] = float(payload[k]) if k == 'usd_vnd_rate' else _whole(payload[k])
-            except (TypeError, ValueError):
+                values[k] = _rate(payload[k]) if k == 'usd_vnd_rate' else _whole(payload[k])
+                if k != 'usd_vnd_rate' and abs(values[k]) > _MAX_WHOLE:
+                    raise ValueError('too large')
+            except (TypeError, ValueError, OverflowError):
                 return {'success': False, 'error': f'{k} must be a number'
                         + ('' if k == 'usd_vnd_rate' else ' with no decimals')}
             if values[k] <= 0 and k != 'review_notice_days':

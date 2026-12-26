@@ -24,7 +24,8 @@ membership tables, queries or sync route.
 ### API (new endpoints, under `/api/v1/crm`)
 
 - `GET /membership?year=YYYY` returns each customer's tier at every month end of
-  the year, together with monthly spend (`token_required`). `year` defaults to the
+  the year, together with monthly spend (`section_required('CRM')`: the card's page;
+  both endpoints carry phones and tier history). `year` defaults to the
   current year in local time and must be between 2023 and the current year.
   ```
   { success, year, today, tracking_started, last_sync,
@@ -44,6 +45,9 @@ membership tables, queries or sync route.
   - Measured: 1.9s and about 1.5 MB uncompressed for 2026 (2,418 customers).
 - `GET /membership/customers/<sid>/history` returns every event, newest first, each
   with `change` set to `initial | observed | upgrade | downgrade | change`.
+  Each row also has `prev_year_tier` on the year view (January's "from" tier).
+- Both answer 403 without the `CRM` section (PR #95 review 3; any signed-in user
+  could read them before).
 
 ### Deploy
 

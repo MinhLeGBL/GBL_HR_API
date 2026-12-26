@@ -3,7 +3,6 @@ CRM membership card endpoints (crm 1.3.0). The data is owned by the membership
 module; CRM only reads it, so these tests check the delegation and HTTP mapping.
 """
 import json
-from datetime import date
 from unittest.mock import patch
 
 import pytest
@@ -14,6 +13,7 @@ from app.modules.crm.service import CRMService
 SERVICE_PATH = 'app.modules.crm.routes.crm_service'
 VERIFY = 'app.core.auth.middleware.auth_service.verify_token'
 GET_USER = 'app.core.auth.middleware.auth_service.get_user_by_sid'
+PERMS = 'app.modules.permissions.service.PermissionService.get_user_permissions_v2'
 HEADERS = {'Authorization': 'Bearer testtoken'}
 
 
@@ -27,13 +27,15 @@ def client():
 
 @pytest.fixture(autouse=True)
 def auth():
-    with patch(VERIFY) as verify, patch(GET_USER) as get_user:
+    """Signed in, holding the CRM section (the page the card sits on)."""
+    with patch(VERIFY) as verify, patch(GET_USER) as get_user, \
+            patch(PERMS, return_value=[{'section_code': 'CRM'}]) as perms:
         verify.return_value = {'sid': 1, 'email': 'a@test.com', 'role': 'admin',
                                'role_code': 'ADMIN', 'type': 'access'}
         get_user.return_value = {'sid': 1, 'role': 'admin', 'role_code': 'ADMIN',
                                  'department_id': 1, 'department_code': 'IT',
                                  'department': {'id': 1, 'code': 'IT', 'name': 'IT'}}
-        yield
+        yield perms
 
 
 class TestDelegation:
@@ -87,3 +89,15 @@ class TestRoutes:
 
     def test_crm_no_longer_has_a_sync_route(self, client):
         assert client.post('/api/v1/crm/admin/membership/sync', headers=HEADERS).status_code == 404
+
+
+class TestNeedsTheCrmSection:
+    """Phones, tier history and correction notes: not for every signed-in user."""
+
+    @pytest.mark.parametrize('url', ['/api/v1/crm/membership?year=2026',
+                                     '/api/v1/crm/membership/customers/42/history'])
+    @patch(SERVICE_PATH)
+    def test_refused_without_crm(self, svc, url, client, auth):
+        auth.return_value = [{'section_code': 'MEMBERSHIP'}]
+        assert client.get(url, headers=HEADERS).status_code == 403
+        assert not svc.get_membership_year.called and not svc.get_membership_history.called

@@ -57,6 +57,7 @@ jobs:
             crm:
               - 'app/modules/crm/**'
               - 'tests/unit/modules/crm/**'
+              - 'app/modules/membership/**'      # the Membership Status card reads it
             custom_reports:
               - 'app/modules/custom_reports/**'
               - 'tests/unit/modules/custom_reports/**'

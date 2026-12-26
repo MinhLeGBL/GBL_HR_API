@@ -1,6 +1,6 @@
 """CRM API routes — RFM customer segmentation (CR #40)."""
 from flask import Blueprint, jsonify, request
-from app.core.auth.middleware import token_required, admin_required
+from app.core.auth.middleware import token_required, admin_required, section_required
 from .service import CRMService
 
 crm_bp = Blueprint('crm', __name__, url_prefix='/api/v1/crm')
@@ -127,10 +127,12 @@ def update_config():
 
 
 # ----------------------------------------------------------------------
-# Membership tiers (read through the membership module)
+# Membership tiers (read through the membership module). Gated on the CRM
+# section, the page the card sits on: these carry phones, tier history and
+# correction notes (PR #95 review 3).
 # ----------------------------------------------------------------------
 @crm_bp.route('/membership', methods=['GET'])
-@token_required
+@section_required('CRM')
 def get_membership_year():
     year = request.args.get('year', type=int)
     try:
@@ -144,7 +146,7 @@ def get_membership_year():
 
 
 @crm_bp.route('/membership/customers/<int:customer_sid>/history', methods=['GET'])
-@token_required
+@section_required('CRM')
 def get_membership_history(customer_sid):
     try:
         result = crm_service.get_membership_history(customer_sid)

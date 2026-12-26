@@ -40,7 +40,7 @@ else:
     load_dotenv()
 
 from app.modules.membership.tracking import build_backfill_events, normalize_tier  # noqa: E402
-from app.modules.membership.repository import MembershipRepository  # noqa: E402
+from app.modules.membership.repository import HistoryNotEmpty, MembershipRepository  # noqa: E402
 
 BACKUP_TABLE = 'REPORTUSER.CUSTOMER_BKDEC062023'
 BACKUP_DATE = date(2023, 12, 6)
@@ -105,7 +105,10 @@ def main():
     existing = repo.count_events()
     if existing:
         raise SystemExit(f'membership_history already holds {existing:,} rows — refusing to backfill.')
-    n = repo.insert_backfill_events(events)
+    try:
+        n = repo.insert_backfill_events(events)     # checks again, under the lock
+    except HistoryNotEmpty as e:
+        raise SystemExit(str(e))
     print(f'\nWritten: {n:,} events.')
 
 

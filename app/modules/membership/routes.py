@@ -22,7 +22,7 @@ def _user() -> str:
 
 _ERROR_STATUS = {'NOT_FOUND': 404, 'QUEUE_CHANGED': 409, 'SEND_FAILED': 502,
                  'MAIL_NOT_READY': 409, 'NO_BACKFILL': 409, 'SYNC_FAILED': 502,
-                 'EVALUATE_FAILED': 500}
+                 'EVALUATE_FAILED': 500, 'SYNC_REFUSED': 502}
 
 
 def _respond(result, ok=200):
