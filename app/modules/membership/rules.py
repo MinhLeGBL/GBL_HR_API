@@ -43,6 +43,11 @@ AT_RISK            the membership year ends within ``review_notice_days`` (defau
                    active exception.
 MISSING_VALID_FROM a GOLD/DIAMOND customer without a parseable Valid from — the
                    review date cannot be known. A process slip in POS.
+VALID_FROM_UPDATE  the tool rolled Retail Pro's stale Valid from forward (see
+                   VALID_FROM_BASELINE) and Retail Pro still shows the old date:
+                   IT sets it to the tool's date (user, 2026-12-27). Approved
+                   automatically. Not raised beside an UPGRADE, RENEW or
+                   DOWNGRADE, which give IT a new Valid from of their own.
 UNDATED_CHANGE     not a policy check: a tier change the backfill could not date
                    (changed between the 2023 backup and the snapshot, no usable
                    Valid from). Left as an alert for someone to set the date with
@@ -77,9 +82,14 @@ VALID_FROM_BASELINE = date(2026, 12, 1)
 # The IT workflow (user, 2026-12-25). A user approves or rejects these:
 DECISION_KINDS = ('UPGRADE', 'DOWNGRADE')
 # These need no decision. They are approved on creation and go out in the next
-# IT email: RENEW (keep the tier, move Valid from on) and MISSING_VALID_FROM
-# (IT enters the date).
-AUTO_APPROVED_KINDS = ('RENEW', 'MISSING_VALID_FROM')
+# IT email: RENEW (keep the tier, move Valid from on), MISSING_VALID_FROM (IT
+# enters the date) and VALID_FROM_UPDATE (IT enters the date the tool rolled to).
+AUTO_APPROVED_KINDS = ('RENEW', 'MISSING_VALID_FROM', 'VALID_FROM_UPDATE')
+# The tool rolled the date; IT is asked to enter it (user, 2026-12-27: "raise
+# ... a to sent to IT to update the retailpro valid from date").
+VALID_FROM_UPDATE = 'VALID_FROM_UPDATE'
+# Findings that already give IT a new Valid from: no separate update beside them.
+_SETS_VALID_FROM = ('UPGRADE', 'RENEW', 'DOWNGRADE')
 # Everything else (AT_RISK, UNDATED_CHANGE) is a notice for the user only.
 
 # Not a policy finding: a user moved the customer's review date. It goes in the
@@ -91,7 +101,7 @@ REVIEW_MOVED = 'REVIEW_MOVED'
 # one item in the Send to IT pile and none left in the alert list (user,
 # 2026-12-25). An APPROVED upgrade is not replaced: the move updates its
 # Valid from instead (service.set_review_date).
-REVIEW_SUPERSEDES = ('DOWNGRADE', 'RENEW', 'AT_RISK', 'UPGRADE')
+REVIEW_SUPERSEDES = ('DOWNGRADE', 'RENEW', 'AT_RISK', 'UPGRADE', 'VALID_FROM_UPDATE')
 
 DEFAULT_SETTINGS: Dict[str, Any] = {
     'usd_vnd_rate': 26080,          # Vietcombank USD sell rate, 2026-12-25
@@ -283,7 +293,8 @@ def evaluate_customer(customer: Dict[str, Any],
     Args:
         customer: {customer_sid, tier (normalised), valid_from_raw}. valid_from_raw
             is the date the policy uses: rolled forward, or the tool's own
-            (``service.apply_override``).
+            (``service.apply_override``, which also sets ``valid_from_source``
+            and ``rp_valid_from``).
         bills: [{bill_date, amount, doc_no, store_code}] — amount net of returns.
         settings: thresholds + rate (see DEFAULT_SETTINGS).
         today: evaluation date.
@@ -351,9 +362,18 @@ def evaluate_customer(customer: Dict[str, Any],
         if _rank(q_tier) < _rank(tier):
             findings.append(finding('AT_RISK', tier, gap_tier=tier))
 
+    # Retail Pro still shows the stale date the tool rolled forward: ask IT to
+    # enter the tool's (user, 2026-12-27), unless a finding above already
+    # gives IT a new Valid from.
+    if (customer.get('valid_from_source') == 'rolled'
+            and not any(f['kind'] in _SETS_VALID_FROM for f in findings)):
+        findings.append(finding(VALID_FROM_UPDATE, tier))
+
     for f in findings:
         f['evidence']['valid_from'] = valid_from.isoformat()
         f['evidence']['review_date'] = review_date.isoformat()
+        if f['kind'] == VALID_FROM_UPDATE:
+            f['evidence']['rp_valid_from'] = customer.get('rp_valid_from')
     return findings
 
 
