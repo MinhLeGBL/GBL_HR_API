@@ -198,12 +198,10 @@ class TestAlerts:
 
 class TestCustomers:
 
-    def test_search_needs_two_characters(self, svc):
-        assert svc.search_customers('a') == {'success': True, 'customers': []}
-        svc.repo.search_customers.assert_not_called()
-
     def test_search_sid_as_string(self, svc):
-        svc.repo.search_customers.return_value = [{'customer_sid': 690000000000000123, 'name': 'A'}]
+        svc.repo.customers_page.return_value = {
+            'customers': [{'customer_sid': 690000000000000123, 'name': 'A'}],
+            'total': 1, 'tier_counts': {}, 'as_of': None}
         assert svc.search_customers('ng')['customers'][0]['customer_sid'] == '690000000000000123'
 
     def test_detail_not_found(self, svc):

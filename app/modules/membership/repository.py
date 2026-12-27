@@ -316,25 +316,85 @@ class MembershipRepository:
             conn.close()
         return rows[0] if rows else None
 
-    def search_customers(self, q: str, limit: int = 50) -> List[Dict[str, Any]]:
-        """Name / phone / customer code contains ``q`` (case-insensitive); VIPs first."""
-        like = f'%{q.strip()}%'
+    def customers_page(self, q: str, tier: Optional[str], limit: int, offset: int) -> Dict[str, Any]:
+        """
+        One page of customers, highest spend first (``membership_spend``:
+        the membership year, or the last 12 months without one; membership 1.1.0). ``q``: name / phone / customer code contains it, case ignored;
+        empty lists everyone. ``tier``: a tier, or 'NONE' for no tier.
+        ``tier_counts`` counts the customers ``q`` matches by tier ('NONE' for
+        no tier), before the tier filter, so the filter chips can show them.
+        """
+        where, params = [], []
+        if q:
+            like = f'%{q}%'
+            where.append('(c.name ILIKE %s OR c.phone ILIKE %s OR c.cust_code ILIKE %s)')
+            params += [like, like, like]
+        q_where = ('WHERE ' + ' AND '.join(where)) if where else ''
+        if tier == 'NONE':
+            where.append('c.tier IS NULL')
+        elif tier:
+            where.append('c.tier = %s')
+            params.append(tier)
+        page_where = ('WHERE ' + ' AND '.join(where)) if where else ''
         conn = get_postgres_connection()
         try:
             cur = conn.cursor()
-            cur.execute("""
-                SELECT customer_sid, cust_code, name, phone, tier, valid_from_raw, active
-                FROM membership_customers
-                WHERE name ILIKE %s OR phone ILIKE %s OR cust_code ILIKE %s
-                ORDER BY CASE tier WHEN 'DIAMOND' THEN 0 WHEN 'GOLD' THEN 1
-                                   WHEN 'MEMBER' THEN 2 ELSE 3 END, name
-                LIMIT %s
-            """, (like, like, like, limit))
+            cur.execute(f"""
+                SELECT COALESCE(c.tier, 'NONE'), COUNT(*) FROM membership_customers c
+                {q_where} GROUP BY 1
+            """, params[:3] if q else [])
+            tier_counts = {t: int(n) for t, n in cur.fetchall()}
+            cur.execute(f"SELECT COUNT(*) FROM membership_customers c {page_where}", params)
+            total = int(cur.fetchone()[0])
+            cur.execute(f"""
+                SELECT c.customer_sid, c.cust_code, c.name, c.phone, c.tier, c.valid_from_raw,
+                       c.active, s.spend, s.largest_bill, s.bills, s.spend_from, s.spend_to,
+                       s.spend_kind
+                FROM membership_customers c
+                LEFT JOIN membership_spend s ON s.customer_sid = c.customer_sid
+                {page_where}
+                ORDER BY COALESCE(s.spend, 0) DESC,
+                         CASE c.tier WHEN 'DIAMOND' THEN 0 WHEN 'GOLD' THEN 1
+                                     WHEN 'MEMBER' THEN 2 ELSE 3 END,
+                         c.name NULLS LAST, c.customer_sid
+                LIMIT %s OFFSET %s
+            """, params + [limit, offset])
             rows = _rows(cur)
+            cur.execute('SELECT MAX(as_of) FROM membership_spend')
+            as_of = cur.fetchone()[0]
             cur.close()
         finally:
             conn.close()
-        return rows
+        return {'customers': rows, 'total': total, 'tier_counts': tier_counts, 'as_of': as_of}
+
+    def replace_spend(self, rows: List[tuple], as_of: date) -> int:
+        """
+        Replace every customer's spend: rows of (customer_sid, spend, largest
+        bill, bill count, from, to, kind), as ``spend_row`` builds them. One
+        transaction under a lock, so two policy checks at once cannot
+        interleave their rows.
+        """
+        from psycopg2.extras import execute_values
+        conn = get_postgres_connection()
+        try:
+            cur = conn.cursor()
+            cur.execute('SELECT pg_advisory_xact_lock(%s)', (_SYNC_LOCK_KEY + 3,))
+            cur.execute('DELETE FROM membership_spend')
+            if rows:
+                execute_values(cur, """
+                    INSERT INTO membership_spend (customer_sid, spend, largest_bill, bills,
+                                                  spend_from, spend_to, spend_kind, as_of)
+                    VALUES %s
+                """, [(*r, as_of) for r in rows],
+                    page_size=1000)
+            conn.commit()
+            cur.close()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+        return len(rows)
 
     def list_events(self, up_to: date, customer_sid: Optional[int] = None,
                     include_superseded: bool = False) -> List[Dict[str, Any]]:
