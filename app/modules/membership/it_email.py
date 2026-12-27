@@ -15,6 +15,9 @@ Sections, in this order (user, 2026-12-25):
   extend              rejected UPGRADE/DOWNGRADE: keep the tier, new Valid from
   review              REVIEW_MOVED: a user moved the review date; set Valid from
                       to the new review date - 1 year
+  valid_from          VALID_FROM_UPDATE (approved automatically): keep the tier;
+                      Retail Pro's stale Valid from becomes the date the tool
+                      rolled it to (user, 2026-12-27)
   missing_valid_from  MISSING_VALID_FROM: enter the customer's Valid from
 """
 from datetime import date
@@ -27,19 +30,20 @@ from openpyxl.styles import Alignment, Font, PatternFill
 
 from .tracking import parse_valid_from
 
-SECTIONS = ('upgrade', 'downgrade', 'renew', 'extend', 'review', 'missing_valid_from')
+SECTIONS = ('upgrade', 'downgrade', 'renew', 'extend', 'review', 'valid_from', 'missing_valid_from')
 
 # Sections -> sheets. The Renew sheet holds every "keep the tier, new Valid
 # from" row: renewals, rejected upgrades/downgrades and moved review dates, plus
 # customers missing a Valid from (no new date: IT enters the card's start date).
 SHEETS = (('Upgrade', ('upgrade',)), ('Downgrade', ('downgrade',)),
-          ('Renew', ('renew', 'extend', 'review', 'missing_valid_from')))
+          ('Renew', ('renew', 'extend', 'review', 'valid_from', 'missing_valid_from')))
 XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
 
 _REASONS = {
     'renew':              'Renewal: still qualifies',
     'extend':             'Upgrade/downgrade not approved: keep the tier',
     'review':             'Review date moved (next review {review})',
+    'valid_from':         'Valid from out of date: the latest anniversary (next review {review})',
     'missing_valid_from': 'Missing Valid from: enter the date the card started',
 }
 
@@ -49,7 +53,8 @@ def section_of(kind: str, status: str) -> Optional[str]:
     if status == 'rejected':
         return 'extend'
     return {'UPGRADE': 'upgrade', 'DOWNGRADE': 'downgrade', 'RENEW': 'renew',
-            'REVIEW_MOVED': 'review', 'MISSING_VALID_FROM': 'missing_valid_from'}.get(kind)
+            'REVIEW_MOVED': 'review', 'MISSING_VALID_FROM': 'missing_valid_from',
+            'VALID_FROM_UPDATE': 'valid_from'}.get(kind)
 
 
 def _as_date(d: Optional[Any]) -> Optional[date]:

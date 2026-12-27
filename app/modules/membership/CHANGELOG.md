@@ -3,6 +3,43 @@
 All notable changes to this module. Versioning per
 [CLAUDE.md → Branch & Version Conventions](../../../CLAUDE.md).
 
+## [1.2.0] — 2026-12-27
+
+**Retail Pro's stale Valid from goes to IT; the Customers tab shows both dates.**
+The user said: "the tool should assume to raise the valid from date to the latest 12
+months aniversary but at the sametime raise a either an alert or a to sent to IT
+to udpate the retailpro valid from date. in customer there should also be a
+separate column to show the tool valid from date and the retail pro vaid from
+date".
+
+- **The roll is unchanged.** Since 1.0.0 the tool has used Retail Pro's date rolled
+  forward to its latest anniversary before `VALID_FROM_BASELINE` (2026-12-01):
+  01-Apr-24 → 2026-04-01, review 2027-04-01. The baseline stays fixed. Rolling
+  to the anniversary before *today* would mean no review date ever passes, so
+  nobody would be renewed or downgraded.
+- **New kind `VALID_FROM_UPDATE`**, raised for a Gold or Diamond customer whose
+  date the tool rolled (`valid_from_source == 'rolled'`).
+  - Approved automatically, like RENEW (`AUTO_APPROVED_KINDS`), so it goes straight to Ready to send.
+  - Not raised beside an UPGRADE, RENEW or DOWNGRADE, which give IT a new Valid from of their own.
+  - A moved review date replaces it (`REVIEW_SUPERSEDES`).
+  - Evidence adds `rp_valid_from`. The fingerprint carries the rolled date.
+- **IT email:** new section `valid_from`, on the **Renew** sheet.
+  - The reason reads "Valid from out of date: the latest anniversary (next review …)".
+  - Current Valid from is Retail Pro's; New Valid from is the rolled date, worked out at send time.
+  - The item is left out if Retail Pro already shows a current date.
+  - After sending it waits as **Sent to IT**. Once Retail Pro shows the date (no roll needed), it resolves as `tier_updated` ("Updated in Retail Pro").
+  - Queue items also carry `current_valid_from` (Retail Pro's parsed date) for the preview.
+- **`GET /customers` rows add:**
+  - `valid_from_tool`: the date the policy uses, for Gold/Diamond only.
+  - `valid_from_rp`: Retail Pro's, parsed.
+  - `valid_from_source`: 'rolled', 'tool' or 'retail_pro'.
+  - `rp_outdated`: true while Retail Pro does not show the tool's date. This covers a roll, and a renewal or rejection sent to IT that IT has not entered yet.
+- **Counts as of 2026-12-27:**
+  - Production, read-only, rules run in memory: 369 of 433 Gold/Diamond customers roll, and **360 get a VALID_FROM_UPDATE**. The other 9 have a RENEW, DOWNGRADE or UPGRADE. Every other kind is unchanged.
+  - Local evaluate against live Oracle: the same 360. Ready to send is then 365.
+- No schema change and no migration. The requests appear at the next policy
+  check (02:00 +07, or Sync now) and go to IT only when a user presses Send to IT.
+
 ## [1.1.0] — 2026-12-27
 
 **Customers tab lists everyone, highest spend first, with a tier filter**

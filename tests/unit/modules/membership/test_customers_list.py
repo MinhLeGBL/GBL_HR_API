@@ -103,6 +103,7 @@ class TestSearchCustomers:
         return {'customers': list(rows), 'total': total, 'tier_counts': counts or {}, 'as_of': as_of}
 
     def test_empty_query_lists_everyone(self, svc):
+        svc.repo.valid_from_overrides.return_value = {}
         svc.repo.customers_page.return_value = self.page(
             [{'customer_sid': 9, 'name': 'A', 'spend': Decimal('1500000.50'),
               'largest_bill': Decimal('900000'), 'bills': 2, 'spend_from': date(2026, 4, 1),
@@ -113,7 +114,9 @@ class TestSearchCustomers:
         assert out['total'] == 6941 and out['tier_counts'] == {'NONE': 4524, 'GOLD': 176}
         assert out['customers'][0] == {'customer_sid': '9', 'name': 'A', 'spend': 1500000.5,
                                        'largest_bill': 900000.0, 'bills': 2, 'spend_from': '2026-04-01',
-                                       'spend_to': '2026-12-27', 'spend_kind': 'period'}
+                                       'spend_to': '2026-12-27', 'spend_kind': 'period',
+                                       'valid_from_tool': None, 'valid_from_rp': None,
+                                       'valid_from_source': None, 'rp_outdated': False}
         assert out['spend_as_of'] == '2026-12-27'
 
     def test_no_spend_yet_is_null(self, svc):
