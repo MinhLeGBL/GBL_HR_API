@@ -37,6 +37,12 @@ date".
 - **Counts as of 2026-12-27:**
   - Production, read-only, rules run in memory: 369 of 433 Gold/Diamond customers roll, and **360 get a VALID_FROM_UPDATE**. The other 9 have a RENEW, DOWNGRADE or UPGRADE. Every other kind is unchanged.
   - Local evaluate against live Oracle: the same 360. Ready to send is then 365.
+- **`GET /customers` rows add `progress` {renew, upgrade}** (user, 2026-12-28: "in
+  customer tab add 2 column for progress bar for the current tier renew and
+  upgrade (similar to the one in alert)"). This is `tier_progress()` on the row's
+  stored spend and largest bill, at today's thresholds, the same as the Alerts tab.
+  Both are null before the first policy check. Renew is null without Gold or
+  Diamond; upgrade is null for Diamond and Staff.
 - No schema change and no migration. The requests appear at the next policy
   check (02:00 +07, or Sync now) and go to IT only when a user presses Send to IT.
 

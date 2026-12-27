@@ -658,6 +658,9 @@ class MembershipService:
           valid_from_rp      Retail Pro's, parsed (``valid_from_raw`` is its text);
           valid_from_source  'rolled' | 'tool' | 'retail_pro';
           rp_outdated        Retail Pro does not show the tool's date yet.
+        And ``progress`` {renew, upgrade}: how far that spend goes toward
+        keeping the tier and toward the next one up, as the Alerts tab shows
+        it (``tier_progress``, today's thresholds); both null before a check.
         """
         tier = (tier or '').strip().upper() or None
         if tier and tier not in CUSTOMER_TIER_FILTERS:
@@ -673,6 +676,7 @@ class MembershipService:
         def day(v):
             return v.isoformat() if v else None
         overrides = self.repo.valid_from_overrides() if res['customers'] else {}
+        th = thresholds_vnd(self.repo.get_settings()) if res['customers'] else {}
         customers = []
         for r in res['customers']:
             seen = apply_override(r, overrides.get(int(r['customer_sid'])))
@@ -686,6 +690,10 @@ class MembershipService:
                 'valid_from_tool': day(tool_vf), 'valid_from_rp': day(rp_vf),
                 'valid_from_source': seen['valid_from_source'] if vip else None,
                 'rp_outdated': bool(tool_vf and tool_vf != rp_vf),
+                'progress': tier_progress(
+                    None if r.get('spend') is None else
+                    {'cumulative': r['spend'], 'largest_bill': {'amount': r.get('largest_bill') or 0}},
+                    r.get('tier'), th),
             })
         as_of = res['as_of']
         return {'success': True, 'customers': customers, 'total': res['total'],

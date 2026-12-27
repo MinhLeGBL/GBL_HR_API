@@ -27,6 +27,7 @@ def svc():
     with patch('app.modules.membership.service.MembershipRepository'):
         s = MembershipService()
     s.repo = MagicMock()
+    s.repo.get_settings.return_value = dict(DEFAULT_SETTINGS)
     return s
 
 
@@ -116,8 +117,29 @@ class TestSearchCustomers:
                                        'largest_bill': 900000.0, 'bills': 2, 'spend_from': '2026-04-01',
                                        'spend_to': '2026-12-27', 'spend_kind': 'period',
                                        'valid_from_tool': None, 'valid_from_rp': None,
-                                       'valid_from_source': None, 'rp_outdated': False}
+                                       'valid_from_source': None, 'rp_outdated': False,
+                                       'progress': {'renew': None, 'upgrade': {
+                                           'tier': 'GOLD', 'pct': 0, 'single_pct': 0, 'cumulative_pct': 0}}}
         assert out['spend_as_of'] == '2026-12-27'
+
+    def test_progress_bars_as_on_the_alerts_tab(self, svc):
+        rate = DEFAULT_SETTINGS['usd_vnd_rate']
+        svc.repo.valid_from_overrides.return_value = {}
+        row = {'customer_sid': 1, 'valid_from_raw': None, 'spend': Decimal(6000 * rate),
+               'largest_bill': Decimal(1000 * rate), 'bills': 3, 'spend_from': None, 'spend_to': None,
+               'spend_kind': 'rolling'}
+        svc.repo.customers_page.return_value = self.page(
+            [{**row, 'tier': 'GOLD'}, {**row, 'customer_sid': 2, 'tier': 'DIAMOND'},
+             {**row, 'customer_sid': 3, 'tier': 'STAFF'},
+             {**row, 'customer_sid': 4, 'tier': 'MEMBER', 'spend': None, 'largest_bill': None}], total=4)
+        p = {r['customer_sid']: r['progress'] for r in svc.search_customers()['customers']}
+        # Gold: 6,000 of the 10,000 USD total keeps it (one 1,000 bill is 20% of 5,000);
+        # toward Diamond, 6,000 of 20,000.
+        assert p['1'] == {'renew': {'tier': 'GOLD', 'pct': 60, 'single_pct': 20, 'cumulative_pct': 60},
+                          'upgrade': {'tier': 'DIAMOND', 'pct': 30, 'single_pct': 10, 'cumulative_pct': 30}}
+        assert p['2']['renew']['tier'] == 'DIAMOND' and p['2']['upgrade'] is None   # nothing above Diamond
+        assert p['3'] == {'renew': None, 'upgrade': None}                            # Staff: outside the policy
+        assert p['4'] == {'renew': None, 'upgrade': None}                            # no check yet
 
     def test_no_spend_yet_is_null(self, svc):
         svc.repo.customers_page.return_value = self.page(
