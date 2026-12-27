@@ -117,7 +117,10 @@ def it_email_history():
 @membership_bp.route('/customers', methods=['GET'])
 @section_required(SECTION)
 def search_customers():
-    return _guard(lambda: _respond(membership_service.search_customers(request.args.get('q', ''))))
+    a = request.args
+    return _guard(lambda: _respond(membership_service.search_customers(
+        a.get('q', ''), a.get('tier') or None,
+        a.get('page', default=1, type=int), a.get('page_size', default=50, type=int))))
 
 
 @membership_bp.route('/customers/<int:customer_sid>', methods=['GET'])
