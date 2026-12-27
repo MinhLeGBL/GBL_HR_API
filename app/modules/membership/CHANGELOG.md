@@ -5,31 +5,35 @@ All notable changes to this module. Versioning per
 
 ## [1.1.0] — 2026-12-27
 
-**Customers tab lists everyone, highest 12-month spend first, with a tier
-filter** (user, 2026-12-27: "it should show all customer and order them base on
-latest 12 month spending. The tab should also have a filter for memebership type").
+**Customers tab lists everyone, highest spend first, with a tier filter**
+(user, 2026-12-27: "it should show all customer and order them base on latest 12
+month spending. The tab should also have a filter for memebership type", then
+"order by the current spending of their current 12 month membership period").
 
-- **New table `membership_spend`** (customer_sid PK, `spend_12m`,
-  `largest_bill_12m`, `bills_12m`, `as_of`). ⚠ **Schema change: run
-  `MembershipService().init_database()` after the deploy.** Until then
+- **The spend is what the policy counts** (`spend_row()`): for a Gold/Diamond
+  customer with a Valid from, the **current membership year**, from Valid from
+  to today, or to the day before the review date once that has passed
+  (`spend_kind` 'period'). For anyone else, the **last 12 months**: today and
+  the 364 days before ('rolling'). VAT included, net of returns, bills after
+  the check's date excluded. This is the same window and figure as the customer
+  dialog; checked on the local database for the top 8 customers.
+- **New table `membership_spend`** (customer_sid PK, `spend`, `largest_bill`,
+  `bills`, `spend_from`, `spend_to`, `spend_kind`, `as_of`). ⚠ **Schema change:
+  run `MembershipService().init_database()` after the deploy.** Until then
   `GET /customers` returns 500.
 - **`evaluate()` rewrites it** for every customer from the bills it already
-  reads, so there is no extra Oracle query (local run: 5.5 s, 6,941 rows). The spend is the
-  **last 12 months** (today and the 364 days before), VAT included, net of
-  returns, bills after the check's date excluded: `spend_row()`. That is the
-  customer dialog's "Spend, last 12 months" for a customer without a
-  membership year. For a Gold/Diamond customer the dialog shows the membership
-  year instead, so the two can differ. Replaced in one transaction under an
-  advisory lock (`_SYNC_LOCK_KEY + 3`). The run summary gains `spend_customers`.
+  reads, so there is no extra Oracle query (local run: 5.5 s, 6,941 rows).
+  Replaced in one transaction under an advisory lock (`_SYNC_LOCK_KEY + 3`). The
+  run summary gains `spend_customers`.
 - **`GET /customers?q=&tier=&page=&page_size=`**: every customer when `q` is
-  empty (the old two-character minimum is gone), ordered by `spend_12m` desc,
-  then tier, then name. `tier` is DIAMOND / GOLD / MEMBER / STAFF, or NONE for
-  no tier; anything else returns 400 `BAD_TIER`. `page_size` defaults to 50,
-  capped at 100. The response adds `total`, `page`, `page_size`,
-  `tier_counts` (the customers `q` matches by tier, before the tier filter;
-  `NONE` for no tier) and `spend_as_of` (the last check's date; null before
-  the first). Each customer gains `spend_12m`, `largest_bill_12m` and
-  `bills_12m` (null before the first check).
+  empty (the old two-character minimum is gone), ordered by `spend` desc, then
+  tier, then name. `tier` is DIAMOND / GOLD / MEMBER / STAFF, or NONE for no
+  tier; anything else returns 400 `BAD_TIER`. `page_size` defaults to 50,
+  capped at 100. The response adds `total`, `page`, `page_size`, `tier_counts`
+  (the customers `q` matches by tier, before the tier filter; `NONE` for no
+  tier) and `spend_as_of` (the last check's date; null before the first). Each
+  customer gains `spend`, `largest_bill`, `bills`, `spend_from`, `spend_to`
+  and `spend_kind` (all null before the first check).
 - `MembershipRepository.search_customers` is replaced by `customers_page`.
 
 ## [1.0.0] — 2026-12-25

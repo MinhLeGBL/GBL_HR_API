@@ -1,7 +1,8 @@
 """
-Customers tab (membership 1.1.0, 2026-12-27): every customer, highest
-last-12-months spend first, a page at a time, with a tier filter. The spend
-is written by each policy check from the bills it already reads.
+Customers tab (membership 1.1.0, 2026-12-27): every customer, highest spend
+first, a page at a time, with a tier filter. The spend is what the policy
+counts (the membership year, or the last 12 months without one), written by
+each policy check from the bills it already reads.
 """
 from datetime import date, timedelta
 from decimal import Decimal
@@ -29,15 +30,36 @@ def svc():
     return s
 
 
+NO_TIER = {'tier': None, 'valid_from_raw': None}
+YEAR_AGO = TODAY - timedelta(days=364)
+
+
 class TestSpendRow:
 
-    def test_last_12_months_net_of_returns(self):
+    def test_without_a_membership_year_last_12_months_net_of_returns(self):
         # today and the 364 days before count; day 365 does not
         rows = [bill(0, 100), bill(364, 50), bill(365, 1000), bill(10, 300, returned=120)]
-        assert spend_row(7, rows, TODAY) == (7, 330.0, 180.0, 3)
+        assert spend_row(7, NO_TIER, rows, TODAY) == (7, 330.0, 180.0, 3, YEAR_AGO, TODAY, 'rolling')
+
+    def test_member_without_valid_from_is_rolling(self):
+        assert spend_row(7, {'tier': 'MEMBER', 'valid_from_raw': '01-Jun-26'}, [bill(3, 10)], TODAY)[4:] == \
+            (YEAR_AGO, TODAY, 'rolling')
+
+    def test_gold_counts_its_membership_year_only(self):
+        # Valid from 1 Oct 2026: bills before it belong to no year of this tier
+        gold = {'tier': 'GOLD', 'valid_from_raw': '01-Oct-26'}
+        rows = [bill(10, 400), bill(100, 900)]          # 17 Dec and 18 Sep 2026
+        assert spend_row(7, gold, rows, TODAY) == (7, 400.0, 400.0, 1, date(2026, 10, 1), TODAY, 'period')
+
+    def test_overdue_year_stops_the_day_before_the_review(self):
+        # Valid from 1 Dec 2025: the year ran to 30 Nov 2026; a December bill is next year's
+        diamond = {'tier': 'DIAMOND', 'valid_from_raw': '01-Dec-25'}
+        rows = [bill(20, 500), bill(40, 700)]           # 7 Dec and 17 Nov 2026
+        assert spend_row(7, diamond, rows, TODAY) == \
+            (7, 700.0, 700.0, 1, date(2025, 12, 1), date(2026, 11, 30), 'period')
 
     def test_no_bills(self):
-        assert spend_row(7, [], TODAY) == (7, 0, 0, 0)
+        assert spend_row(7, NO_TIER, [], TODAY) == (7, 0, 0, 0, YEAR_AGO, TODAY, 'rolling')
 
 
 class TestEvaluateWritesSpend:
@@ -58,7 +80,7 @@ class TestEvaluateWritesSpend:
         out = svc.evaluate(today=TODAY)
         rows, as_of = svc.repo.replace_spend.call_args.args
         assert as_of == TODAY
-        assert sorted(rows) == [(1, 500.0, 500.0, 2), (2, 0, 0, 0)]
+        assert sorted(r[:4] for r in rows) == [(1, 500.0, 500.0, 2), (2, 0, 0, 0)]
         assert out['spend_customers'] == 2
 
     def test_bills_after_today_do_not_count(self, svc):
@@ -72,7 +94,7 @@ class TestEvaluateWritesSpend:
         svc.repo.list_undated_events.return_value = []
         svc.repo.apply_findings.return_value = {}
         svc.evaluate(today=TODAY)
-        assert svc.repo.replace_spend.call_args.args[0] == [(1, 100.0, 100.0, 1)]
+        assert [r[:4] for r in svc.repo.replace_spend.call_args.args[0]] == [(1, 100.0, 100.0, 1)]
 
 
 class TestSearchCustomers:
@@ -82,21 +104,24 @@ class TestSearchCustomers:
 
     def test_empty_query_lists_everyone(self, svc):
         svc.repo.customers_page.return_value = self.page(
-            [{'customer_sid': 9, 'name': 'A', 'spend_12m': Decimal('1500000.50'),
-              'largest_bill_12m': Decimal('900000'), 'bills_12m': 2}],
+            [{'customer_sid': 9, 'name': 'A', 'spend': Decimal('1500000.50'),
+              'largest_bill': Decimal('900000'), 'bills': 2, 'spend_from': date(2026, 4, 1),
+              'spend_to': TODAY, 'spend_kind': 'period'}],
             total=6941, counts={'NONE': 4524, 'GOLD': 176}, as_of=TODAY)
         out = svc.search_customers()
         svc.repo.customers_page.assert_called_once_with('', None, 50, 0)
         assert out['total'] == 6941 and out['tier_counts'] == {'NONE': 4524, 'GOLD': 176}
-        assert out['customers'][0] == {'customer_sid': '9', 'name': 'A', 'spend_12m': 1500000.5,
-                                       'largest_bill_12m': 900000.0, 'bills_12m': 2}
+        assert out['customers'][0] == {'customer_sid': '9', 'name': 'A', 'spend': 1500000.5,
+                                       'largest_bill': 900000.0, 'bills': 2, 'spend_from': '2026-04-01',
+                                       'spend_to': '2026-12-27', 'spend_kind': 'period'}
         assert out['spend_as_of'] == '2026-12-27'
 
     def test_no_spend_yet_is_null(self, svc):
         svc.repo.customers_page.return_value = self.page(
-            [{'customer_sid': 9, 'spend_12m': None, 'largest_bill_12m': None, 'bills_12m': None}], total=1)
+            [{'customer_sid': 9, 'spend': None, 'largest_bill': None, 'bills': None,
+              'spend_from': None, 'spend_to': None, 'spend_kind': None}], total=1)
         out = svc.search_customers()
-        assert out['customers'][0]['spend_12m'] is None and out['spend_as_of'] is None
+        assert out['customers'][0]['spend'] is None and out['spend_as_of'] is None
 
     def test_tier_filter_and_paging(self, svc):
         svc.repo.customers_page.return_value = self.page()

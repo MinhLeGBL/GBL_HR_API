@@ -318,8 +318,8 @@ class MembershipRepository:
 
     def customers_page(self, q: str, tier: Optional[str], limit: int, offset: int) -> Dict[str, Any]:
         """
-        One page of customers, highest last-12-months spend first (membership
-        1.1.0). ``q``: name / phone / customer code contains it, case ignored;
+        One page of customers, highest spend first (``membership_spend``:
+        the membership year, or the last 12 months without one; membership 1.1.0). ``q``: name / phone / customer code contains it, case ignored;
         empty lists everyone. ``tier``: a tier, or 'NONE' for no tier.
         ``tier_counts`` counts the customers ``q`` matches by tier ('NONE' for
         no tier), before the tier filter, so the filter chips can show them.
@@ -348,11 +348,12 @@ class MembershipRepository:
             total = int(cur.fetchone()[0])
             cur.execute(f"""
                 SELECT c.customer_sid, c.cust_code, c.name, c.phone, c.tier, c.valid_from_raw,
-                       c.active, s.spend_12m, s.largest_bill_12m, s.bills_12m
+                       c.active, s.spend, s.largest_bill, s.bills, s.spend_from, s.spend_to,
+                       s.spend_kind
                 FROM membership_customers c
                 LEFT JOIN membership_spend s ON s.customer_sid = c.customer_sid
                 {page_where}
-                ORDER BY COALESCE(s.spend_12m, 0) DESC,
+                ORDER BY COALESCE(s.spend, 0) DESC,
                          CASE c.tier WHEN 'DIAMOND' THEN 0 WHEN 'GOLD' THEN 1
                                      WHEN 'MEMBER' THEN 2 ELSE 3 END,
                          c.name NULLS LAST, c.customer_sid
@@ -366,11 +367,12 @@ class MembershipRepository:
             conn.close()
         return {'customers': rows, 'total': total, 'tier_counts': tier_counts, 'as_of': as_of}
 
-    def replace_spend(self, rows: List[Tuple[int, float, float, int]], as_of: date) -> int:
+    def replace_spend(self, rows: List[tuple], as_of: date) -> int:
         """
-        Replace every customer's last-12-months spend: rows of (customer_sid,
-        spend, largest bill, bill count). One transaction under a lock, so
-        two policy checks at once cannot interleave their rows.
+        Replace every customer's spend: rows of (customer_sid, spend, largest
+        bill, bill count, from, to, kind), as ``spend_row`` builds them. One
+        transaction under a lock, so two policy checks at once cannot
+        interleave their rows.
         """
         from psycopg2.extras import execute_values
         conn = get_postgres_connection()
@@ -380,10 +382,10 @@ class MembershipRepository:
             cur.execute('DELETE FROM membership_spend')
             if rows:
                 execute_values(cur, """
-                    INSERT INTO membership_spend
-                        (customer_sid, spend_12m, largest_bill_12m, bills_12m, as_of)
+                    INSERT INTO membership_spend (customer_sid, spend, largest_bill, bills,
+                                                  spend_from, spend_to, spend_kind, as_of)
                     VALUES %s
-                """, [(sid, spend, largest, n, as_of) for sid, spend, largest, n in rows],
+                """, [(*r, as_of) for r in rows],
                     page_size=1000)
             conn.commit()
             cur.close()

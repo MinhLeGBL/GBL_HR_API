@@ -147,16 +147,20 @@ def bills_since(customers: List[Dict[str, Any]], today: date) -> date:
                today - timedelta(days=_MAX_LOOKBACK_DAYS))
 
 
-def spend_row(sid: int, bills: List[Dict[str, Any]], today: date) -> tuple:
+def spend_row(sid: int, cust: Dict[str, Any], bills: List[Dict[str, Any]], today: date) -> tuple:
     """
-    (customer_sid, spend, largest bill, bill count) over the last 12 months
-    (today and the 364 days before), VAT included and net of returns: the
-    customer dialog's "Spend, last 12 months" for a customer without a
-    membership year. ``bills`` must not hold bills after ``today``.
+    (customer_sid, spend, largest bill, bill count, from, to, kind): the spend
+    the policy counts, VAT included and net of returns (user, 2026-12-27:
+    "order by the current spending of their current 12 month membership
+    period"). A Gold/Diamond customer with a Valid from: the current membership
+    year ('period'); anyone else: the last 12 months ('rolling'). The same
+    window and figure as the customer dialog. ``cust`` carries any Valid from
+    override already; ``bills`` must not hold bills after ``today``.
     """
-    w = window_stats(bills, today - timedelta(days=YEAR_DAYS - 1), today)
+    start, end, kind = spend_window(cust.get('tier'), parse_valid_from(cust.get('valid_from_raw')), today)
+    w = window_stats(bills, start, end)
     largest = w['largest_bill']['amount'] if w['largest_bill'] else 0
-    return sid, round(w['cumulative'], 2), round(largest, 2), w['bill_count']
+    return sid, round(w['cumulative'], 2), round(largest, 2), w['bill_count'], start, end, kind
 
 
 # The Customers tab's tier filter: a tier, or NONE for customers without one.
@@ -242,15 +246,15 @@ class MembershipService:
                 findings += self._findings(sid, cust, own, settings, today,
                                            strongest_exception(by_customer.get(sid, []), today),
                                            declined)
-                spend_rows.append(spend_row(sid, own, today))
+                spend_rows.append(spend_row(sid, cust, own, today))
             for ev in self.repo.list_undated_events():
                 sid = int(ev['customer_sid'])
                 cust = customers.get(sid, {'tier': None, 'valid_from_raw': None})
                 f = undated_finding(cust, ev, _BACKUP_DATE)
                 findings.append({**f, 'customer_sid': sid, 'fingerprint': undated_key(ev)})
             applied = self.repo.apply_findings(findings, customers, today)
-            # The bills are already here: keep each customer's 12-month spend
-            # for the Customers tab (membership 1.1.0).
+            # The bills are already here: keep each customer's spend for the
+            # Customers tab (membership 1.1.0).
             applied['spend_customers'] = self.repo.replace_spend(spend_rows, today)
         except Exception as e:
             self.repo.log_run('evaluate', triggered_by, started, None, str(e))
@@ -632,10 +636,11 @@ class MembershipService:
     def search_customers(self, q: str = '', tier: Optional[str] = None,
                          page: int = 1, page_size: int = 50) -> Dict[str, Any]:
         """
-        Every customer, highest last-12-months spend first, a page at a time
-        (membership 1.1.0). ``q`` narrows by name / phone / code; ``tier`` by
-        tier ('NONE' = no tier). The spend is as of the last policy check
-        (``spend_as_of``); null before the first one.
+        Every customer, highest spend first, a page at a time (membership
+        1.1.0). The spend is what the policy counts: the membership year, or
+        the last 12 months without one (``spend_kind``), as of the last policy
+        check (``spend_as_of``); null before the first one. ``q`` narrows by
+        name / phone / code; ``tier`` by tier ('NONE' = no tier).
         """
         tier = (tier or '').strip().upper() or None
         if tier and tier not in CUSTOMER_TIER_FILTERS:
@@ -647,9 +652,12 @@ class MembershipService:
 
         def money(v):
             return None if v is None else float(v)
+
+        def day(v):
+            return v.isoformat() if v else None
         customers = [{**r, 'customer_sid': str(r['customer_sid']),
-                      'spend_12m': money(r.get('spend_12m')),
-                      'largest_bill_12m': money(r.get('largest_bill_12m'))}
+                      'spend': money(r.get('spend')), 'largest_bill': money(r.get('largest_bill')),
+                      'spend_from': day(r.get('spend_from')), 'spend_to': day(r.get('spend_to'))}
                      for r in res['customers']]
         as_of = res['as_of']
         return {'success': True, 'customers': customers, 'total': res['total'],
@@ -1115,15 +1123,19 @@ class MembershipService:
                     error         TEXT
                 )
             """)
-            # membership 1.1.0: each customer's last-12-months spend, rewritten by
-            # every policy check, so the Customers tab can sort and page on it.
+            # membership 1.1.0: each customer's spend in the window the policy
+            # counts (the membership year, or the last 12 months without one),
+            # rewritten by every policy check so the Customers tab can sort on it.
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS membership_spend (
-                    customer_sid      BIGINT PRIMARY KEY,
-                    spend_12m         NUMERIC(16,2) NOT NULL,
-                    largest_bill_12m  NUMERIC(16,2) NOT NULL,
-                    bills_12m         INTEGER NOT NULL,
-                    as_of             DATE NOT NULL
+                    customer_sid  BIGINT PRIMARY KEY,
+                    spend         NUMERIC(16,2) NOT NULL,
+                    largest_bill  NUMERIC(16,2) NOT NULL,
+                    bills         INTEGER NOT NULL,
+                    spend_from    DATE NOT NULL,
+                    spend_to      DATE NOT NULL,
+                    spend_kind    TEXT NOT NULL,
+                    as_of         DATE NOT NULL
                 )
             """)
             conn.commit()
