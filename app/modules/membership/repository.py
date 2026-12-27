@@ -22,7 +22,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from app.core.database import get_oracle_connection, get_postgres_connection
 from .queries import MembershipQueries
 from .rules import (AUTO_APPROVED_KINDS, DECISION_KINDS, DEFAULT_SETTINGS, REVIEW_MOVED,
-                    REVIEW_SUPERSEDES, vf_key)
+                    REVIEW_SUPERSEDES, VALID_FROM_UPDATE, vf_key)
 from .tracking import diff_tiers, normalize_tier
 
 # Serialises writers of the history (daily job, "Sync now", backfill,
@@ -627,6 +627,11 @@ class MembershipRepository:
                 if fp.startswith('UNDATED_CHANGE:'):
                     # Only a correction of the undated entry removes this finding.
                     resolution = 'date_set'
+                elif (fp.startswith(f'{VALID_FROM_UPDATE}:')
+                      and tiers_now.get(sid, {}).get('valid_from_source') == 'retail_pro'):
+                    # The date the tool rolled to went away because Retail Pro
+                    # now shows a current one: IT entered it.
+                    resolution = 'tier_updated'
                 else:
                     now = tiers_now.get(sid, {})
                     fp_tier, fp_vf = fp.split(':')[2], fp.split(':', 3)[3]

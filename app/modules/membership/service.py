@@ -47,7 +47,7 @@ logger = logging.getLogger(__name__)
 _STUCK_EMAIL_MINUTES = 30
 # IT email sections that give the tool a new Valid from (finish_email stores
 # it): an item with none is not sent.
-_NEEDS_NEW_VF = ('renew', 'extend', 'review')
+_NEEDS_NEW_VF = ('renew', 'extend', 'review', 'valid_from')
 _EMAIL_RE = re.compile(r'^[^@\s,;]+@[^@\s,;]+\.[^@\s,;]+$')
 # Bills are read from the earliest spend window start (a membership year still
 # waiting for its review can begin more than a year ago), but never further
@@ -463,6 +463,10 @@ class MembershipService:
                 # Worked out at send time: the membership year now beginning
                 # (a renewal that waited past another anniversary moves to it).
                 new_vf = latest_anniversary(vf, today) if vf else None
+            elif section == 'valid_from':
+                # The date the tool rolled to, as of sending. None once Retail
+                # Pro shows it (or any newer date): nothing left to ask.
+                new_vf = vf if cust.get('valid_from_source') == 'rolled' else None
             elif section == 'upgrade':
                 # A new card starts the day IT is asked, unless the user moved
                 # the review date while the upgrade waited to be sent.
@@ -473,11 +477,15 @@ class MembershipService:
                 continue
             items.append({
                 'alert_id': a['id'], 'customer_sid': str(sid), 'section': section,
-                'review_date': (a.get('evidence') or {}).get('review_date') if section == 'review' else None,
+                'review_date': ((a.get('evidence') or {}).get('review_date') if section == 'review'
+                                else _iso(add_one_year(new_vf)) if section == 'valid_from' else None),
                 'kind': a['kind'], 'cust_code': a.get('cust_code'), 'name': a.get('name'),
                 'phone': a.get('phone'), 'current_tier': a.get('tier_now') or a.get('current_tier'),
                 'target_tier': a.get('target_tier'), 'valid_from': _iso(vf),
                 'rp_valid_from': a.get('valid_from_raw'), 'new_valid_from': _iso(new_vf),
+                # What Retail Pro shows now, as the workbook's "Current Valid
+                # from" (the tool's own date only when Retail Pro's is unreadable).
+                'current_valid_from': _iso(parse_valid_from(a.get('valid_from_raw')) or vf),
                 'approval_required': a.get('approval_required'),
                 'decided_by': a.get('decided_by'), 'note': a.get('status_note'),
             })
@@ -641,6 +649,18 @@ class MembershipService:
         the last 12 months without one (``spend_kind``), as of the last policy
         check (``spend_as_of``); null before the first one. ``q`` narrows by
         name / phone / code; ``tier`` by tier ('NONE' = no tier).
+
+        Each row also carries both Valid from dates (membership 1.2.0, user
+        2026-12-27), so a user can see where Retail Pro is behind:
+          valid_from_tool    the date the policy uses (rolled forward, or held
+                             by the tool after a decision sent to IT); Gold and
+                             Diamond only, as nobody else has a membership year;
+          valid_from_rp      Retail Pro's, parsed (``valid_from_raw`` is its text);
+          valid_from_source  'rolled' | 'tool' | 'retail_pro';
+          rp_outdated        Retail Pro does not show the tool's date yet.
+        And ``progress`` {renew, upgrade}: how far that spend goes toward
+        keeping the tier and toward the next one up, as the Alerts tab shows
+        it (``tier_progress``, today's thresholds); both null before a check.
         """
         tier = (tier or '').strip().upper() or None
         if tier and tier not in CUSTOMER_TIER_FILTERS:
@@ -655,10 +675,26 @@ class MembershipService:
 
         def day(v):
             return v.isoformat() if v else None
-        customers = [{**r, 'customer_sid': str(r['customer_sid']),
-                      'spend': money(r.get('spend')), 'largest_bill': money(r.get('largest_bill')),
-                      'spend_from': day(r.get('spend_from')), 'spend_to': day(r.get('spend_to'))}
-                     for r in res['customers']]
+        overrides = self.repo.valid_from_overrides() if res['customers'] else {}
+        th = thresholds_vnd(self.repo.get_settings()) if res['customers'] else {}
+        customers = []
+        for r in res['customers']:
+            seen = apply_override(r, overrides.get(int(r['customer_sid'])))
+            vip = r.get('tier') in VIP_TIERS
+            tool_vf = parse_valid_from(seen['valid_from_raw']) if vip else None
+            rp_vf = parse_valid_from(r.get('valid_from_raw'))
+            customers.append({
+                **r, 'customer_sid': str(r['customer_sid']),
+                'spend': money(r.get('spend')), 'largest_bill': money(r.get('largest_bill')),
+                'spend_from': day(r.get('spend_from')), 'spend_to': day(r.get('spend_to')),
+                'valid_from_tool': day(tool_vf), 'valid_from_rp': day(rp_vf),
+                'valid_from_source': seen['valid_from_source'] if vip else None,
+                'rp_outdated': bool(tool_vf and tool_vf != rp_vf),
+                'progress': tier_progress(
+                    None if r.get('spend') is None else
+                    {'cumulative': r['spend'], 'largest_bill': {'amount': r.get('largest_bill') or 0}},
+                    r.get('tier'), th),
+            })
         as_of = res['as_of']
         return {'success': True, 'customers': customers, 'total': res['total'],
                 'page': page, 'page_size': page_size, 'tier_counts': res['tier_counts'],

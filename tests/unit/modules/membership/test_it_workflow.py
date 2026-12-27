@@ -406,7 +406,7 @@ class TestItEmail:
             out = svc.it_email_preview(TODAY)
         assert out['total'] == 3 and out['mail_mode'] == 'dryrun'
         assert out['counts'] == {'upgrade': 0, 'downgrade': 1, 'renew': 1, 'extend': 1,
-                                 'review': 0, 'missing_valid_from': 0}
+                                 'review': 0, 'valid_from': 0, 'missing_valid_from': 0}
         assert out['recipients'] == ['it@gbl.vn']
         renew = out['sections']['renew'][0]
         assert renew['new_valid_from'] == '2026-12-01' and renew['customer_sid'] == '8'

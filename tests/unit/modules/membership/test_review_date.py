@@ -172,7 +172,7 @@ class TestEmailBuilder:
 
     def test_review_goes_to_the_renew_sheet(self):
         assert it_email.section_of('REVIEW_MOVED', 'approved') == 'review'
-        assert dict(it_email.SHEETS)['Renew'] == ('renew', 'extend', 'review', 'missing_valid_from')
+        assert dict(it_email.SHEETS)['Renew'] == ('renew', 'extend', 'review', 'valid_from', 'missing_valid_from')
 
 
 class TestRepository:
@@ -189,7 +189,8 @@ class TestRepository:
         assert insert[0][1][1] == 'REVIEW_MOVED' and json.loads(insert[0][1][4]) == ev
         close = calls[-1]
         assert "resolution = 'review_moved'" in close[0][0] and 'it_email_id IS NULL' in close[0][0]
-        assert close[0][1][0] == 50 and close[0][1][3] == ['DOWNGRADE', 'RENEW', 'AT_RISK', 'UPGRADE']
+        assert close[0][1][0] == 50 and close[0][1][3] == ['DOWNGRADE', 'RENEW', 'AT_RISK', 'UPGRADE',
+                                                                  'VALID_FROM_UPDATE']
         conn.commit.assert_called_once()
 
     @patch(PG)
