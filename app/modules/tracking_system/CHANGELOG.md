@@ -1,5 +1,32 @@
 # Tracking System — Changelog
 
+## 1.2.0 — 2026-12-28
+
+### Added — Convert RTV to sale (the Out tab)
+
+The user: "sometime i allow item to be transfered to HQ then return to the
+supplier but that actually a sale". A return to supplier (RTV) line can now be
+recorded as a sale, in the restricted area only.
+
+- RTV = posted `VOUCHER` with `vou_type = 1` and no slip flag (all at HQ,
+  numbered by HQ's `VOU_NO`). `vou_type = 1` with a slip flag is a reversed
+  transfer slip and is excluded.
+- `GET /out/rtv/search?q=` — an RTV number (`RTV-2055`, `RTV 2055` or `2055`),
+  a UPC prefix or an ALU substring. Each line carries `retail_ex_vat` and a
+  `slipped_from` hint (the last store that slipped the item to the RTV's store).
+- `GET /out/rtv/options` — active stores and active salespeople (Oracle
+  `EMPLOYEE` with a `USER_NAME`, as commission matches them).
+- `POST /out/rtv` — `{"lines": [{line_id, entered_revenue, store, employee_sid,
+  sale_date?}]}`, all or nothing. Whole line only. Store and salesperson are
+  the user's pick, checked against Oracle; `sale_date` defaults to the RTV date,
+  not in the future, not before 2024-01-01. Revenue is what was received, no VAT.
+- `GET /out/rtv`, `DELETE /out/rtv/<id>`. All behind the unlock.
+- New table **`tracking_rtv_sales`** (one row per RTV line). **Needs
+  `TrackingSystemService().init_database()` after deploy.**
+- `reconciliation_deltas()` adds `'rtv'`: the converted sales, for custom
+  reports to ADD. New `rtv_sales(date_from, date_to)` for commission (not gated:
+  the user wants them counted in commission with no separate source).
+
 ## 1.1.0 — 2026-11-26
 
 For custom reports' reconciliation (custom_reports 0.9.0). Read-only; this

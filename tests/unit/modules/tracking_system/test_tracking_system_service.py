@@ -1,5 +1,5 @@
 """Unit tests for TrackingSystemService — the employee-number gate."""
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from unittest.mock import MagicMock, patch
 
@@ -201,11 +201,26 @@ class TestReconciliationDeltas:
         cur.fetchall.side_effect = [
             [(690838565000149556, Decimal('266851.85'))],
             [(11, 2025, Decimal('-1500')), (11, None, Decimal('300'))],
+            [(803158076000158357, 2055, date(2026, 12, 20), 'RWR', 690044794000192360,
+              'VY_BE', 802848595000176800, Decimal('2'), Decimal('38320370.37'),
+              Decimal('30000000'))],
         ]
+        # The cursor is closed when its `with` block ends: every read is inside it.
+        closed = {'v': False}
+        conn.cursor.return_value.__exit__.side_effect = lambda *a: closed.update(v=True)
+
+        def execute(*a):
+            assert not closed['v'], 'read after the cursor was closed'
+        cur.execute.side_effect = execute
         with patch(CONN, return_value=conn):
             d = svc.reconciliation_deltas()
         assert d == {'out': {690838565000149556: 266851.85},
-                     'in': {(11, 2025): -1500.0, (11, None): 300.0}}
+                     'in': {(11, 2025): -1500.0, (11, None): 300.0},
+                     'rtv': [{'line_id': 803158076000158357, 'rtv_no': 2055,
+                              'sale_date': '2026-12-20', 'store': 'RWR',
+                              'employee_sid': 690044794000192360, 'employee_username': 'VY_BE',
+                              'item_sid': 802848595000176800, 'qty': 2.0,
+                              'retail_ex_vat': 38320370.37, 'entered_revenue': 30000000.0}]}
         sql = ' '.join(c.args[0] for c in cur.execute.call_args_list)
         assert 'entered_revenue - oracle_revenue' in sql
         assert 'entered_unit_cost - landed_unit_cost' in sql

@@ -50,7 +50,7 @@ item and year (In) or line (Out) again updates that row rather than adding anoth
 import hmac
 import logging
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, List, Optional
 
@@ -139,7 +139,7 @@ def _sid(value: Any) -> Optional[int]:
 
 
 # Columns holding Oracle SIDs, sent to the client as strings (see `_sid`).
-_SID_KEYS = ('item_sid', 'line_id', 'bill_id')
+_SID_KEYS = ('item_sid', 'line_id', 'bill_id', 'voucher_id', 'employee_sid')
 
 
 def _year(value: Any) -> Optional[int]:
@@ -158,6 +158,11 @@ def _f(value: Any) -> Optional[float]:
 
 
 _BILL_RE = re.compile(r'^(?:([A-Za-z]{2,6})\s*-?\s*)?(\d{1,9})$')
+_RTV_RE = re.compile(r'^(?:RTV\s*-?\s*)?(\d{1,9})$', re.IGNORECASE)
+
+# The earliest date a converted RTV sale may carry: custom reports start at
+# 2024-01-01 (`MIN_FROM_DATE`), so anything earlier could never be reported.
+RTV_SALE_MIN_DATE = date(2024, 1, 1)
 
 
 def parse_bill_no(q: str) -> Optional[tuple]:
@@ -171,6 +176,22 @@ def parse_bill_no(q: str) -> Optional[tuple]:
         return None
     store = m.group(1).upper() if m.group(1) else None
     return store, int(m.group(2))
+
+
+def parse_rtv_no(q: str) -> Optional[int]:
+    """'RTV-2055', 'rtv 2055', 'RTV2055', '2055' → 2055; else None."""
+    m = _RTV_RE.match(q.strip())
+    return int(m.group(1)) if m else None
+
+
+def _date(value: Any) -> Optional[date]:
+    """An ISO yyyy-mm-dd string from JSON, or None."""
+    if not isinstance(value, str):
+        return None
+    try:
+        return date.fromisoformat(value.strip())
+    except ValueError:
+        return None
 
 
 def _search_binds(q: str) -> Dict[str, str]:
@@ -272,6 +293,45 @@ class TrackingSystemService:
                         updated_by        BIGINT REFERENCES users(sid) ON DELETE SET NULL,
                         updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
                     )
+                ''')
+                # 1.2.0: an RTV line that was really a sale. One row per RTV
+                # line (`line_id` = VOU_ITEM.SID), always the whole line. The
+                # store and salesperson are the user's choice, not Oracle's:
+                # the sale is credited there in the reconciled custom report
+                # and in commission. Item and price columns are a snapshot of
+                # Oracle at import, for the list; reports re-read the item.
+                cur.execute('''
+                    CREATE TABLE IF NOT EXISTS tracking_rtv_sales (
+                        id                BIGSERIAL PRIMARY KEY,
+                        line_id           BIGINT NOT NULL UNIQUE,
+                        voucher_id        BIGINT,
+                        rtv_no            BIGINT,
+                        rtv_date          DATE,
+                        sale_date         DATE NOT NULL,
+                        store             VARCHAR(20) NOT NULL,
+                        employee_sid      BIGINT NOT NULL,
+                        employee_username VARCHAR(100),
+                        employee_name     VARCHAR(255),
+                        item_sid          BIGINT NOT NULL,
+                        upc               VARCHAR(50),
+                        alu               VARCHAR(100),
+                        description       TEXT,
+                        brand             VARCHAR(255),
+                        department        VARCHAR(50),
+                        season            VARCHAR(50),
+                        qty               NUMERIC(18, 2) NOT NULL,
+                        retail_price      NUMERIC(18, 2) NOT NULL,
+                        retail_ex_vat     NUMERIC(18, 2) NOT NULL,
+                        entered_revenue   NUMERIC(18, 2) NOT NULL,
+                        created_by        BIGINT REFERENCES users(sid) ON DELETE SET NULL,
+                        created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        updated_by        BIGINT REFERENCES users(sid) ON DELETE SET NULL,
+                        updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    )
+                ''')
+                cur.execute('''
+                    CREATE INDEX IF NOT EXISTS ix_tracking_rtv_sales_sale_date
+                    ON tracking_rtv_sales (sale_date)
                 ''')
             conn.commit()
             return {'success': True}
@@ -420,10 +480,12 @@ class TrackingSystemService:
         """Every tracked difference, for adding to the system's figures.
 
             {'out': {line_id: entered_revenue - oracle_revenue},
-             'in':  {(item_sid, year or None): entered_unit_cost - landed_unit_cost}}
+             'in':  {(item_sid, year or None): entered_unit_cost - landed_unit_cost},
+             'rtv': [converted RTV sale, see `rtv_sales`]}
 
         `out` is per bill line, exactly the tracking revenue the Out tab
-        shows (a return line is negative here, as on that tab). `in` is per
+        shows (a return line is negative here, as on that tab). `rtv` are
+        sales Oracle does not have at all: the caller ADDS them. `in` is per
         UNIT: the caller multiplies by the units it counts. None when the
         database cannot answer, so a caller can refuse rather than show
         system figures as if reconciled.
@@ -440,9 +502,63 @@ class TrackingSystemService:
                             'FROM tracking_in_items')
                 in_ = {(int(sid), int(yr) if yr is not None else None): float(d)
                        for sid, yr, d in cur.fetchall()}
-            return {'out': out, 'in': in_}
+                rtv = self._rtv_sales(cur)
+            return {'out': out, 'in': in_, 'rtv': rtv}
         except Exception:
             logger.exception('tracking_system reconciliation_deltas failed')
+            return None
+        finally:
+            conn.close()
+
+    _RTV_SALE_COLS = ('line_id', 'rtv_no', 'sale_date', 'store', 'employee_sid',
+                      'employee_username', 'item_sid', 'qty', 'retail_ex_vat',
+                      'entered_revenue')
+
+    @classmethod
+    def _rtv_sales(cls, cur, date_from: Optional[date] = None,
+                   date_to: Optional[date] = None) -> List[Dict[str, Any]]:
+        sql = f'SELECT {", ".join(cls._RTV_SALE_COLS)} FROM tracking_rtv_sales'
+        binds: List[Any] = []
+        if date_from is not None and date_to is not None:
+            sql += ' WHERE sale_date BETWEEN %s AND %s'
+            binds = [date_from, date_to]
+        cur.execute(sql + ' ORDER BY sale_date, rtv_no, id', binds)
+        out = []
+        for r in cur.fetchall():
+            row = dict(zip(cls._RTV_SALE_COLS, r))
+            out.append({
+                'line_id': int(row['line_id']),
+                'rtv_no': int(row['rtv_no']) if row['rtv_no'] is not None else None,
+                'sale_date': row['sale_date'].isoformat(),
+                'store': row['store'],
+                'employee_sid': int(row['employee_sid']),
+                'employee_username': row['employee_username'],
+                'item_sid': int(row['item_sid']),
+                'qty': float(row['qty']),
+                'retail_ex_vat': float(row['retail_ex_vat']),
+                'entered_revenue': float(row['entered_revenue']),
+            })
+        return out
+
+    def rtv_sales(self, date_from: date, date_to: date) -> Optional[List[Dict[str, Any]]]:
+        """Converted RTV sales dated `date_from`..`date_to` (inclusive), for
+        commission. Not gated: commission counts them for everyone, by the
+        user's rule ("dont separate commission source"). Each row:
+
+            {line_id, rtv_no, sale_date 'YYYY-MM-DD', store, employee_sid,
+             employee_username, item_sid, qty, retail_ex_vat, entered_revenue}
+
+        `entered_revenue` is the revenue actually received, with no VAT
+        (unofficial, the Out tab's rule). None when the database cannot answer.
+        """
+        conn = get_postgres_connection()
+        if conn is None:
+            return None
+        try:
+            with conn.cursor() as cur:
+                return self._rtv_sales(cur, date_from, date_to)
+        except Exception:
+            logger.exception('tracking_system rtv_sales failed')
             return None
         finally:
             conn.close()
@@ -567,6 +683,93 @@ class TrackingSystemService:
         finally:
             conn.close()
 
+    # ------------------------------------------------- returns to supplier
+
+    def _rtv_candidate(self, row: Dict[str, Any]) -> Dict[str, Any]:
+        out = self._item_out(row)
+        out.update({
+            'line_id': str(row['line_id']),
+            'voucher_id': str(row['voucher_id']) if row.get('voucher_id') is not None else None,
+            'rtv_no': int(row['rtv_no']) if row.get('rtv_no') is not None else None,
+            'rtv_date': row.get('rtv_date'),
+            'rtv_store': row.get('rtv_store'),
+            'rtv_note': row.get('rtv_note'),
+            'qty': _f(row.get('qty')) or 0.0,
+            'retail_price': round(_f(row.get('retail_price')) or 0.0, 2),
+            'retail_ex_vat': round(_f(row.get('retail_ex_vat')) or 0.0, 2),
+            'slipped_from': row.get('slipped_from'),
+        })
+        return out
+
+    def search_rtv(self, q: Optional[str]) -> Dict[str, Any]:
+        """Convert RTV to sale: RTV lines matching `q` as an RTV number
+        ('RTV-2055', 'RTV 2055' or bare '2055'), a UPC prefix or an ALU
+        substring. Digits can be an RTV number or the start of a UPC, so both
+        are searched; the RTV's own lines come first, then newest first."""
+        q = self._clean_query(q)
+        if q is None:
+            return {'success': False, 'code': 'INVALID_INPUT',
+                    'error': f'Search needs {SEARCH_MIN_LEN}-{SEARCH_MAX_LEN} characters'}
+        conn = get_oracle_connection()
+        if conn is None:
+            return {'success': False, 'code': 'SERVER_ERROR', 'error': 'Oracle unavailable'}
+        try:
+            cur = conn.cursor()
+            found: Dict[str, Dict[str, Any]] = {}
+            truncated = False
+            rtv_no = parse_rtv_no(q)
+            if rtv_no is not None:
+                cur.execute(TrackingQueries.RTV_LINES_FOR_NO, {'rtv_no': rtv_no, 'lim': LINE_SEARCH_LIMIT})
+                rows = _rows(cur)
+                truncated = len(rows) >= LINE_SEARCH_LIMIT
+                for r in rows:
+                    c = self._rtv_candidate(r)
+                    found[c['line_id']] = c
+            # 'RTV…' is never a UPC or an ALU fragment worth searching.
+            if not q.upper().startswith('RTV'):
+                cur.execute(TrackingQueries.ITEM_SIDS_MATCHING,
+                            {**_search_binds(q), 'lim': ITEM_SEARCH_LIMIT})
+                sids = [int(r[0]) for r in cur.fetchall()]
+                if sids:
+                    binds: Dict[str, Any] = {f's{i}': v for i, v in enumerate(sids)}
+                    binds['lim'] = LINE_SEARCH_LIMIT
+                    placeholders = ', '.join(f':s{i}' for i in range(len(sids)))
+                    cur.execute(TrackingQueries.RTV_LINES_FOR_ITEMS.format(item_sids=placeholders), binds)
+                    rows = _rows(cur)
+                    truncated = truncated or len(rows) >= LINE_SEARCH_LIMIT
+                    for r in rows:
+                        c = self._rtv_candidate(r)
+                        found.setdefault(c['line_id'], c)
+            lines = sorted(found.values(), key=lambda c: c['rtv_date'] or '', reverse=True)
+            lines.sort(key=lambda c: c['rtv_no'] != rtv_no)
+            if len(lines) > LINE_SEARCH_LIMIT:
+                lines, truncated = lines[:LINE_SEARCH_LIMIT], True
+            return {'success': True, 'lines': lines, 'truncated': truncated}
+        except Exception:
+            logger.exception('tracking_system search_rtv failed')
+            return {'success': False, 'code': 'SERVER_ERROR', 'error': 'Search failed'}
+        finally:
+            conn.close()
+
+    def rtv_options(self) -> Dict[str, Any]:
+        """The stores and salespeople a converted sale can be credited to."""
+        conn = get_oracle_connection()
+        if conn is None:
+            return {'success': False, 'code': 'SERVER_ERROR', 'error': 'Oracle unavailable'}
+        try:
+            cur = conn.cursor()
+            cur.execute(TrackingQueries.STORES)
+            stores = [r[0] for r in cur.fetchall()]
+            cur.execute(TrackingQueries.EMPLOYEES)
+            employees = [{'employee_sid': str(r['employee_sid']), 'username': r['username'],
+                          'name': r['name'], 'base_store': r['base_store']} for r in _rows(cur)]
+            return {'success': True, 'stores': stores, 'employees': employees}
+        except Exception:
+            logger.exception('tracking_system rtv_options failed')
+            return {'success': False, 'code': 'SERVER_ERROR', 'error': 'Load failed'}
+        finally:
+            conn.close()
+
     @staticmethod
     def _oracle_in(cur, sql: str, key: str, values: List[int]) -> List[Dict[str, Any]]:
         """Run `sql` with `{key}` expanded to bind placeholders, in chunks."""
@@ -657,6 +860,15 @@ class TrackingSystemService:
     def list_out(self) -> Dict[str, Any]:
         return self._list('tracking_out_lines', self._OUT_COLS,
                           'bill_date DESC, bill_no DESC, id DESC', self._out_row)
+
+    _RTV_COLS = ('id', 'line_id', 'voucher_id', 'rtv_no', 'rtv_date', 'sale_date', 'store',
+                 'employee_sid', 'employee_username', 'employee_name', 'item_sid', 'upc',
+                 'alu', 'description', 'brand', 'department', 'season', 'qty',
+                 'retail_price', 'retail_ex_vat', 'entered_revenue', 'updated_at')
+
+    def list_rtv(self) -> Dict[str, Any]:
+        return self._list('tracking_rtv_sales', self._RTV_COLS,
+                          'sale_date DESC, rtv_no DESC, id DESC', self._serialise)
 
     def _in_row(self, row: Dict[str, Any]) -> Dict[str, Any]:
         r = self._serialise(row)
@@ -788,6 +1000,81 @@ class TrackingSystemService:
                              'upc', 'alu', 'description', 'brand', 'department', 'season',
                              'qty', 'oracle_revenue', 'entered_revenue'))
 
+    def import_rtv(self, user_sid: int, lines: Any, today: Optional[date] = None) -> Dict[str, Any]:
+        """Body rows: {line_id, entered_revenue, store, employee_sid, sale_date}.
+
+        Always the WHOLE RTV line (the user's rule). The RTV line, the store
+        and the salesperson are all checked against Oracle here; nothing about
+        them is taken from the client but the choice. `sale_date` defaults to
+        the RTV's date when absent; it may not be in the future or before
+        `RTV_SALE_MIN_DATE`. Revenue is what was actually received, no VAT.
+        """
+        today = today or date.today()
+        if not isinstance(lines, list) or not lines or len(lines) > MAX_IMPORT_ROWS:
+            return {'success': False, 'code': 'INVALID_INPUT',
+                    'error': f'Send 1-{MAX_IMPORT_ROWS} lines'}
+        errors, ready = [], []
+        seen: Dict[int, int] = {}
+        ora = get_oracle_connection()
+        if ora is None:
+            return {'success': False, 'code': 'SERVER_ERROR', 'error': 'Oracle unavailable'}
+        try:
+            cur = ora.cursor()
+            cur.execute(TrackingQueries.STORES)
+            stores = {r[0] for r in cur.fetchall()}
+            cur.execute(TrackingQueries.EMPLOYEES)
+            employees = {int(r['employee_sid']): r for r in _rows(cur)}
+            for i, ln in enumerate(lines):
+                ln = ln if isinstance(ln, dict) else {}
+                lid, rev = _sid(ln.get('line_id')), _number(ln.get('entered_revenue'))
+                store = ln.get('store').strip().upper() if isinstance(ln.get('store'), str) else None
+                emp = _sid(ln.get('employee_sid'))
+                raw_date = ln.get('sale_date')
+                sale_date = None if raw_date in (None, '') else _date(raw_date)
+
+                def bad(msg):
+                    errors.append({'index': i, 'line_id': str(lid) if lid else None, 'error': msg})
+
+                if lid is None:
+                    bad('line_id must be a SID string'); continue
+                if rev is None or rev < 0:
+                    bad('entered_revenue must be 0 or more'); continue
+                if store not in stores:
+                    bad('Pick a store'); continue
+                if emp is None or emp not in employees:
+                    bad('Pick an active salesperson'); continue
+                if raw_date not in (None, '') and sale_date is None:
+                    bad('sale_date must be yyyy-mm-dd'); continue
+                if lid in seen:
+                    bad(f'Same RTV line as row {seen[lid] + 1}'); continue
+                seen[lid] = i
+                row = self._oracle_one(TrackingQueries.RTV_LINE_BY_ID, {'line_id': lid}, cur)
+                if row is None:
+                    bad('RTV line not found in Oracle'); continue
+                cand = self._rtv_candidate(row)
+                sale_date = sale_date or _date(cand['rtv_date'])
+                if sale_date is None or sale_date > today or sale_date < RTV_SALE_MIN_DATE:
+                    bad(f'sale_date must be between {RTV_SALE_MIN_DATE.isoformat()} and today'); continue
+                e = employees[emp]
+                ready.append({**cand, 'rtv_date': cand['rtv_date'], 'sale_date': sale_date,
+                              'store': store, 'employee_sid': emp,
+                              'employee_username': e['username'], 'employee_name': e['name'],
+                              'entered_revenue': rev})
+        except Exception:
+            logger.exception('tracking_system import_rtv Oracle read failed')
+            return {'success': False, 'code': 'SERVER_ERROR', 'error': 'Import failed'}
+        finally:
+            ora.close()
+
+        if errors:
+            return {'success': False, 'code': 'INVALID_INPUT', 'error': 'Some rows were rejected',
+                    'errors': errors}
+        return self._upsert('tracking_rtv_sales', 'line_id', ('line_id',), ready, user_sid,
+                            ('line_id', 'voucher_id', 'rtv_no', 'rtv_date', 'sale_date', 'store',
+                             'employee_sid', 'employee_username', 'employee_name', 'item_sid',
+                             'upc', 'alu', 'description', 'brand', 'department', 'season',
+                             'qty', 'retail_price', 'retail_ex_vat', 'entered_revenue'))
+
     @staticmethod
     def _upsert(table: str, conflict: str, key_cols: tuple, rows: List[Dict[str, Any]],
                 user_sid: int, cols: tuple) -> Dict[str, Any]:
@@ -820,7 +1107,8 @@ class TrackingSystemService:
             conn.close()
 
     def delete(self, kind: str, row_id: int) -> Dict[str, Any]:
-        table = {'in': 'tracking_in_items', 'out': 'tracking_out_lines'}.get(kind)
+        table = {'in': 'tracking_in_items', 'out': 'tracking_out_lines',
+                 'rtv': 'tracking_rtv_sales'}.get(kind)
         if table is None:
             return {'success': False, 'code': 'INVALID_INPUT', 'error': 'Unknown list'}
         conn = get_postgres_connection()

@@ -133,3 +133,47 @@ def import_out():
 @unlock_required
 def delete_out(row_id):
     return _reply(tracking_system_service.delete('out', row_id))
+
+
+# ---- Out, returns to supplier (1.2.0): an RTV line that was really a sale.
+# Whole line only; the store and salesperson are the user's pick. Counted in
+# the reconciled custom report and in commission.
+
+@tracking_system_bp.route('/out/rtv', methods=['GET'])
+@token_required
+@unlock_required
+def list_rtv():
+    return _reply(tracking_system_service.list_rtv())
+
+
+@tracking_system_bp.route('/out/rtv/search', methods=['GET'])
+@token_required
+@unlock_required
+def search_rtv():
+    """?q= RTV number ('RTV-2055' or '2055'), UPC prefix or ALU substring."""
+    return _reply(tracking_system_service.search_rtv(request.args.get('q')))
+
+
+@tracking_system_bp.route('/out/rtv/options', methods=['GET'])
+@token_required
+@unlock_required
+def rtv_options():
+    """The stores and active salespeople a converted sale can be credited to."""
+    return _reply(tracking_system_service.rtv_options())
+
+
+@tracking_system_bp.route('/out/rtv', methods=['POST'])
+@token_required
+@unlock_required
+def import_rtv():
+    """Body: {"lines": [{"line_id", "entered_revenue", "store", "employee_sid",
+    "sale_date"?}]} — all or nothing."""
+    data = request.get_json(silent=True) or {}
+    return _reply(tracking_system_service.import_rtv(g.sid, data.get('lines')))
+
+
+@tracking_system_bp.route('/out/rtv/<int:row_id>', methods=['DELETE'])
+@token_required
+@unlock_required
+def delete_rtv(row_id):
+    return _reply(tracking_system_service.delete('rtv', row_id))

@@ -1,0 +1,141 @@
+"""Converted RTV sales count in commission (tracking 1.2.0, user 2026-12-28).
+
+"Count into the commission, the commision doesnt have drill down detail eqch
+transaction of each employee so its fine just to show the total number and the
+coresponding commission (dont separate commission source)".
+
+A return to supplier marked as really sold in the restricted area becomes one
+more row of `get_all_sales_data`, for the salesperson and store the user
+picked, so every commission view counts it like an Oracle sale.
+"""
+from datetime import date
+from unittest.mock import MagicMock, patch
+
+import pandas as pd
+import pytest
+
+from app.modules.commission.repository import CommissionRepository
+from app.modules.commission.service import CommissionService
+from app.modules.tracking_system.service import TrackingSystemService
+
+pytestmark = pytest.mark.rtv_sales
+
+ITEM = 802848595000169793
+EMP = 690044794000192360
+
+CONVERTED = {'line_id': 803158076000158357, 'rtv_no': 2029, 'sale_date': '2026-12-10',
+             'store': 'RHN', 'employee_sid': EMP, 'employee_username': 'VY_BE',
+             'item_sid': ITEM, 'qty': 1.0, 'retail_ex_vat': 10_000_000.0,
+             'entered_revenue': 8_000_000.0}
+
+
+def _repo(sales=(CONVERTED,), oracle_sales=()):
+    """A repository whose Oracle answers by query; the RTV feed returns `sales`."""
+    repo = CommissionRepository()
+
+    def execute_query(sql, params=None):
+        if 'INVN_SBS_ITEM i' in sql and 'WHERE i.SID IN' in sql:
+            return [{'ITEM_SID': ITEM, 'VENDOR_CODE': 'ABC', 'CATEGORY': 'SHIRT',
+                     'DEPARTMENT': 'WRTW', 'UPC': '235406'}]
+        if 'FROM EMPLOYEE emp' in sql and 'WHERE emp.SID IN' in sql:
+            return [{'EMPLOYEE_SID': EMP, 'STORE_CODE': 'RHN'}]
+        return [dict(r) for r in oracle_sales]
+
+    repo.execute_query = MagicMock(side_effect=execute_query)
+    return repo
+
+
+class TestRows:
+
+    def test_shaped_like_an_oracle_sale_for_the_picked_salesperson(self):
+        with patch.object(TrackingSystemService, 'rtv_sales', return_value=[CONVERTED]) as feed:
+            (row,) = _repo().get_rtv_sale_rows(date(2026, 12, 1), date(2026, 12, 31))
+        feed.assert_called_once_with(date(2026, 12, 1), date(2026, 12, 31))
+        assert row['EMPLOYEE_SID'] == str(EMP) and row['EMPLOYEE_USERNAME'] == 'VY_BE'
+        assert row['DOC_STORE_CODE'] == 'RHN' and row['STORE_CODE'] == 'RHN'
+        assert row['BILL_NUMBER'] == 'RTV-2029' and row['BILL_SID'] is None
+        assert row['SALE_DATE'] == pd.Timestamp('2026-12-10')
+        assert row['VENDOR_CODE'] == 'ABC' and row['IS_JEWELRY'] == 0
+        assert row['CATEGORY'] == 'SHIRT' and row['DEPARTMENT'] == 'WRTW'
+        # Received revenue has no VAT: it is the before-VAT figure, ×1.1 with VAT.
+        assert row['REVENUE_BEFORE_VAT'] == 8_000_000 and row['REVENUE_WITH_VAT'] == 8_800_000
+        # 8m of a 10m retail value ex VAT: 20% off, the FP side (<= 30%).
+        assert row['DISCOUNT_RATE'] == 0.2
+        assert row['QTY_SOLD'] == 1.0
+
+    def test_jewelry_vendor(self):
+        repo = _repo()
+        base = repo.execute_query.side_effect
+
+        def jewel(sql, params=None):
+            rows = base(sql, params)
+            return [{**r, 'VENDOR_CODE': 'TED'} if 'VENDOR_CODE' in r else r for r in rows]
+
+        repo.execute_query.side_effect = jewel
+        with patch.object(TrackingSystemService, 'rtv_sales', return_value=[CONVERTED]):
+            (row,) = repo.get_rtv_sale_rows(date(2026, 12, 1), date(2026, 12, 31))
+        assert row['IS_JEWELRY'] == 1
+
+    @pytest.mark.parametrize('revenue,rate', [(12_000_000.0, 0.0), (4_000_000.0, 0.6), (0.0, 1.0)])
+    def test_discount_rate_is_clamped(self, revenue, rate):
+        with patch.object(TrackingSystemService, 'rtv_sales',
+                          return_value=[{**CONVERTED, 'entered_revenue': revenue}]):
+            (row,) = _repo().get_rtv_sale_rows(date(2026, 12, 1), date(2026, 12, 31))
+        assert row['DISCOUNT_RATE'] == rate
+
+    @pytest.mark.parametrize('feed', [None, RuntimeError('db down')])
+    def test_a_feed_failure_gives_no_rows_not_an_error(self, feed):
+        kw = {'side_effect': feed} if isinstance(feed, Exception) else {'return_value': feed}
+        with patch.object(TrackingSystemService, 'rtv_sales', **kw):
+            assert _repo().get_rtv_sale_rows(date(2026, 12, 1), date(2026, 12, 31)) == []
+
+    def test_an_oracle_failure_gives_no_rows(self):
+        repo = _repo()
+        repo.execute_query.side_effect = RuntimeError('ORA-12541')
+        with patch.object(TrackingSystemService, 'rtv_sales', return_value=[CONVERTED]):
+            assert repo.get_rtv_sale_rows(date(2026, 12, 1), date(2026, 12, 31)) == []
+
+
+class TestAllSalesData:
+
+    def test_the_month_includes_converted_sales(self):
+        with patch.object(TrackingSystemService, 'rtv_sales', return_value=[CONVERTED]) as feed:
+            df = _repo().get_all_sales_data(2026, 12)
+        feed.assert_called_once_with(date(2026, 12, 1), date(2026, 12, 31))
+        assert len(df) == 1
+        r = df.iloc[0]
+        assert r['employee_username'] == 'VY_BE' and r['bill_number'] == 'RTV-2029'
+        assert r['employee_sid'] == str(EMP) and r['upc_clean'] == '235406'
+
+
+def _oracle_equivalent():
+    """The same sale as CONVERTED, as ALL_SALES_DATA would return it."""
+    return {'SALE_ID': 1, 'UPC': '235406', 'BILL_NUMBER': 556, 'BILL_SID': 99,
+            'DOC_STORE_CODE': 'RHN', 'SALE_DATE': pd.Timestamp('2026-12-10'),
+            'SALE_TIME': '12:00:00', 'CUSTOMER_SID': None, 'EMPLOYEE_SID': EMP,
+            'EMPLOYEE_USERNAME': 'VY_BE', 'STORE_CODE': 'RHN', 'VENDOR_CODE': 'ABC',
+            'IS_JEWELRY': 0, 'CATEGORY': 'SHIRT', 'DEPARTMENT': 'WRTW', 'DISCOUNT_RATE': 0.2,
+            'REVENUE_WITH_VAT': 8_800_000, 'REVENUE_BEFORE_VAT': 8_000_000, 'QTY_SOLD': 1}
+
+
+def test_a_converted_sale_earns_what_the_same_oracle_sale_would():
+    employees = [{'employee_code': 'GL178', 'employee_username': 'VY_BE',
+                  'personal_target': 10_000_000, 'full_name': 'Vy', 'store_code': 'RHN'}]
+
+    def commission(df):
+        repo = MagicMock()
+        repo.get_unpaid_bill_amounts.return_value = {}
+        repo.get_hand_carry_upcs.return_value = []
+        repo.get_all_sales_data.return_value = df
+        out = CommissionService(repository=repo).calculate_personal_commissions(
+            month=12, year=2026, employees=employees)
+        return out.iloc[0]
+
+    with patch.object(TrackingSystemService, 'rtv_sales', return_value=[CONVERTED]):
+        converted = commission(_repo().get_all_sales_data(2026, 12))
+    with patch.object(TrackingSystemService, 'rtv_sales', return_value=[]):
+        oracle = commission(_repo(sales=(), oracle_sales=[_oracle_equivalent()])
+                            .get_all_sales_data(2026, 12))
+    assert converted['total'] > 0
+    assert converted['total'] == oracle['total']
+    assert converted['commission_fashion_fp'] == oracle['commission_fashion_fp']

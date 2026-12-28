@@ -11,7 +11,12 @@ matches the same figure in a custom report:
     qty and revenue are negated so a return reads as a negative line;
   · receipts are posted receiving vouchers, excluding transfer slips and
     vendor returns;
-  · SYSADMIN bills are not sales.
+  · SYSADMIN bills are not sales;
+  · a RETURN TO SUPPLIER (RTV) is a posted voucher with `vou_type = 1` and
+    no slip flag. Every one is at HQ, numbered by HQ's VOU_NO. `vou_type = 1`
+    WITH a slip flag is a reversed transfer slip, not an RTV. Retail Pro books
+    no revenue on an RTV: `vi.price` is the retail price incl. VAT
+    (`vi.tax_perc`, 8 today), `vi.cost` the unit cost.
 
 LANDED COST is `INVN_SBS_ITEM.UDF1_STRING` — a free-text field, numeric on
 ~93% of items (typically ~14% above COST, i.e. cost plus freight/duty) and
@@ -48,6 +53,11 @@ _ITEM_MATCH = "(TO_CHAR(i.upc) LIKE :upc_prefix OR UPPER(i.alu) LIKE :alu_like)"
 _POSTED_RECEIPT = """
             vh.vou_class = 0 AND vh.slip_flag = 0 AND vh.held = 0
             AND vh.status = 4 AND vh.vou_type = 0
+"""
+
+_RTV = """
+            vh.vou_type = 1 AND NVL(vh.slip_flag, 0) = 0
+            AND vh.status = 4 AND vh.held = 0
 """
 
 _SALE_FILTER = """
@@ -157,4 +167,73 @@ class TrackingQueries:
           JOIN rps.voucher vh ON vh.sid = vi.vou_sid
          WHERE vi.item_sid IN ({{sids}}) AND {_POSTED_RECEIPT}
          GROUP BY vi.item_sid, EXTRACT(YEAR FROM vh.post_date)
+    """
+
+    # ----------------------------------------------------- returns to supplier
+    # RTV lines for "Convert RTV to sale" (1.2.0): the user marks an RTV line
+    # that was really sold. `retail_ex_vat` is the line's retail value before
+    # VAT, what the entered revenue is set against for full price vs markdown.
+    # `slipped_from` is a hint only: the last store that slipped this item to
+    # the RTV's store before the RTV. The user still picks the store.
+    _RTV_LINES = f"""
+        SELECT
+            vi.sid                                        AS line_id,
+            vh.sid                                        AS voucher_id,
+            vh.vou_no                                     AS rtv_no,
+            TO_CHAR(vh.post_date, 'YYYY-MM-DD')           AS rtv_date,
+            st.store_code                                 AS rtv_store,
+            vh.note                                       AS rtv_note,
+{_ITEM_COLS},
+            NVL(vi.qty, 0)                                AS qty,
+            NVL(vi.price, 0) * NVL(vi.qty, 0)             AS retail_price,
+            NVL(vi.price, 0) * NVL(vi.qty, 0) / (1 + NVL(vi.tax_perc, 0) / 100)
+                                                          AS retail_ex_vat,
+            NVL(vi.cost, 0) * NVL(vi.qty, 0)              AS cost,
+            (SELECT MAX(o.store_code) KEEP (DENSE_RANK LAST ORDER BY s.post_date)
+               FROM rps.slip s
+               JOIN rps.slip_item si ON si.slip_sid = s.sid
+               JOIN rps.store o      ON o.sid = s.out_store_sid
+              WHERE si.item_sid = vi.item_sid AND s.status = 4
+                AND s.in_store_sid = vh.store_sid AND s.post_date <= vh.post_date)
+                                                          AS slipped_from
+        FROM rps.voucher vh
+        JOIN rps.vou_item vi      ON vi.vou_sid = vh.sid
+        JOIN rps.invn_sbs_item i  ON i.sid = vi.item_sid
+        LEFT JOIN rps.store st    ON st.sid = vh.store_sid
+{_ITEM_JOINS}
+        WHERE {_RTV}
+    """
+
+    RTV_LINES_FOR_NO = _RTV_LINES + """
+          AND vh.vou_no = :rtv_no
+        ORDER BY vi.item_pos
+        FETCH FIRST :lim ROWS ONLY
+    """
+
+    RTV_LINES_FOR_ITEMS = _RTV_LINES + """
+          AND vi.item_sid IN ({item_sids})
+        ORDER BY vh.post_date DESC, vh.vou_no DESC
+        FETCH FIRST :lim ROWS ONLY
+    """
+
+    RTV_LINE_BY_ID = _RTV_LINES + "\n          AND vi.sid = :line_id\n"
+
+    # The stores a converted sale can be credited to (DEMO is store 0).
+    STORES = """
+        SELECT store_code FROM rps.store
+        WHERE active = 1 AND store_no > 0
+        ORDER BY store_no
+    """
+
+    # Salespeople, as commission knows them: DOCUMENT_ITEM.EMPLOYEE1_SID is an
+    # EMPLOYEE row, and commission matches on its USER_NAME.
+    EMPLOYEES = """
+        SELECT e.sid                                      AS employee_sid,
+               e.user_name                                AS username,
+               NVL(e.full_name, e.empl_name)              AS name,
+               st.store_code                              AS base_store
+        FROM rps.employee e
+        LEFT JOIN rps.store st ON st.sid = e.base_store_sid
+        WHERE e.active = 1 AND e.user_name IS NOT NULL
+        ORDER BY st.store_code, NVL(e.full_name, e.empl_name)
     """
