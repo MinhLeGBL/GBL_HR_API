@@ -37,7 +37,7 @@ _ALERT_COLUMNS = ('id', 'customer_sid', 'kind', 'current_tier', 'target_tier',
                   'approval_required', 'evidence', 'fingerprint', 'status',
                   'status_note', 'created_at', 'updated_at', 'updated_by',
                   'resolved_at', 'resolution', 'decided_by', 'decided_at',
-                  'new_valid_from', 'it_email_id')
+                  'new_valid_from', 'it_email_id', 'decided_tier')
 # Alerts a user has decided (or that were approved automatically) and that
 # have not gone out in an IT email yet.
 QUEUED_STATUSES = ('approved', 'rejected')
@@ -600,7 +600,7 @@ class MembershipRepository:
                                 approval_required = %s, status_note = NULL,
                                 decided_by = %s, decided_at = CASE WHEN %s THEN NOW() END,
                                 new_valid_from = NULL, it_email_id = NULL,
-                                superseded_by_alert = NULL,
+                                superseded_by_alert = NULL, decided_tier = NULL,
                                 updated_at = NOW(), updated_by = 'system'
                             WHERE id = %s
                         """, ('approved' if auto else 'open', json.dumps(f['evidence']),
@@ -756,8 +756,9 @@ class MembershipRepository:
         """
         Approve or reject OPEN upgrades/downgrades, in one transaction. Each item
         is {id, status ('approved' | 'rejected' | 'resolved'), new_valid_from,
-        resolution}. 'resolved' is a rejection with nothing for IT to do (no
-        Valid from to move). Returns how many alerts changed; an alert that was
+        resolution, decided_tier}. 'resolved' is a rejection with nothing for IT
+        to do (no Valid from to move); decided_tier is the tier a rejection
+        chose instead of renewing. Returns how many alerts changed; an alert that was
         no longer open (decided by someone else meanwhile) is skipped.
         """
         conn = get_postgres_connection()
@@ -770,10 +771,10 @@ class MembershipRepository:
                     SET status = %s, new_valid_from = %s, resolution = %s,
                         resolved_at = CASE WHEN %s = 'resolved' THEN NOW() END,
                         status_note = %s, decided_by = %s, decided_at = NOW(),
-                        updated_by = %s, updated_at = NOW()
+                        decided_tier = %s, updated_by = %s, updated_at = NOW()
                     WHERE id = %s AND status = 'open' AND kind = ANY(%s)
                 """, (d['status'], d.get('new_valid_from'), d.get('resolution'), d['status'],
-                      note, user, user, d['id'], list(DECISION_KINDS)))
+                      note, user, d.get('decided_tier'), user, d['id'], list(DECISION_KINDS)))
                 n += cur.rowcount
             conn.commit()
             cur.close()
@@ -793,7 +794,7 @@ class MembershipRepository:
                 UPDATE membership_alerts
                 SET status = 'open', new_valid_from = NULL, resolution = NULL,
                     status_note = NULL, decided_by = NULL, decided_at = NULL,
-                    updated_by = %s, updated_at = NOW()
+                    decided_tier = NULL, updated_by = %s, updated_at = NOW()
                 WHERE id = ANY(%s) AND status = ANY(%s) AND kind = ANY(%s)
                   AND it_email_id IS NULL
             """, (user, list(alert_ids), list(QUEUED_STATUSES), list(DECISION_KINDS)))
@@ -971,14 +972,23 @@ class MembershipRepository:
         for the 12 months. Keyed on the target, not the fingerprint, because a
         rejection sent to IT moves the Valid from, which changes the fingerprint
         while the same bills still qualify (PR #95 review 3). An older rejection
-        is over, so it is not returned."""
+        is over, so it is not returned.
+
+        A rejection that downgraded instead (decided_tier, 1.3.0) counts too
+        once it went to IT: its alert closes as 'tier_updated' when IT makes
+        the change, and the same bills must not raise the upgrade again from
+        the lower tier."""
         today = today or date.today()
         conn = get_postgres_connection()
         try:
             cur = conn.cursor()
             cur.execute("""
-                SELECT customer_sid, target_tier, resolved_at FROM membership_alerts
-                WHERE kind = 'UPGRADE' AND status = 'resolved' AND resolution = 'rejected'
+                SELECT customer_sid, target_tier, COALESCE(resolved_at, decided_at)
+                FROM membership_alerts
+                WHERE kind = 'UPGRADE'
+                  AND ((status = 'resolved' AND resolution = 'rejected')
+                       OR (decided_tier IS NOT NULL AND it_email_id IS NOT NULL
+                           AND status IN ('waiting', 'resolved')))
                   AND (%s::bigint IS NULL OR customer_sid = %s)
             """, (customer_sid, customer_sid))
             out = {(int(sid), tier) for sid, tier, at in cur.fetchall() if not _expired(at, today)}

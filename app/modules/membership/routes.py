@@ -84,13 +84,14 @@ def update_alert(alert_id):
 @membership_bp.route('/alerts/decision', methods=['POST'])
 @section_required(SECTION)
 def decide_alerts():
-    """{ids: [...], decision: approve | reject | undo, note}"""
+    """{ids: [...], decision: approve | reject | undo, note, tier}
+    tier (reject only): RENEW (default) or the tier to move to instead."""
     data = request.get_json(silent=True) or {}
     ids = data.get('ids')
     if not isinstance(ids, list) or not all(isinstance(i, (int, str)) and str(i).isdigit() for i in ids):
         return jsonify({'success': False, 'error': 'ids must be a list of alert ids'}), 400
     return _guard(lambda: _respond(membership_service.decide(
-        ids, data.get('decision'), data.get('note'), _user())))
+        ids, data.get('decision'), data.get('note'), _user(), tier=data.get('tier'))))
 
 
 # ---------------------------------------------------------------- IT email

@@ -154,9 +154,9 @@ class TestItWorkflowRoutes:
     def test_decision_passes_through(self, svc, client):
         svc.decide.return_value = {'success': True, 'updated': 2, 'skipped': 0}
         resp = client.post('/api/v1/membership/alerts/decision', headers=HEADERS,
-                           json={'ids': [1, '2'], 'decision': 'reject', 'note': 'CEO'})
+                           json={'ids': [1, '2'], 'decision': 'reject', 'note': 'CEO', 'tier': 'MEMBER'})
         assert resp.status_code == 200
-        svc.decide.assert_called_once_with([1, '2'], 'reject', 'CEO', 'it@test.com')
+        svc.decide.assert_called_once_with([1, '2'], 'reject', 'CEO', 'it@test.com', tier='MEMBER')
 
     @pytest.mark.parametrize('body', [{}, {'ids': 'all'}, {'ids': [1, 'x']}, {'ids': [None]}])
     @patch(SVC)

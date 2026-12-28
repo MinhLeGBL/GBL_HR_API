@@ -92,6 +92,22 @@ VALID_FROM_UPDATE = 'VALID_FROM_UPDATE'
 _SETS_VALID_FROM = ('UPGRADE', 'RENEW', 'DOWNGRADE')
 # Everything else (AT_RISK, UNDATED_CHANGE) is a notice for the user only.
 
+# Rejecting an upgrade or downgrade picks what happens instead (user,
+# 2026-12-28, replacing the typed reason): renew the current tier, or move to
+# any other tier the user chooses, above or below, not the one suggested
+# ("its posible to have a different upgrade option to a different tier from
+# the suggestion" ... "same with downgrade").
+CHOICE_TIERS = ('MEMBER', 'GOLD', 'DIAMOND')
+
+
+def reject_tiers(kind: str, current_tier: Optional[str],
+                 target_tier: Optional[str] = None) -> List[str]:
+    """The tiers a rejection of this UPGRADE / DOWNGRADE may move to instead of
+    renewing: any tier but the current and the suggested one."""
+    if kind not in ('UPGRADE', 'DOWNGRADE'):
+        return []
+    return [t for t in CHOICE_TIERS if t not in (current_tier, target_tier)]
+
 # Not a policy finding: a user moved the customer's review date. It goes in the
 # next IT email (IT sets Valid from = new review date - 1 year) and only takes
 # effect once sent. Saving it closes the customer's open DOWNGRADE / RENEW /
