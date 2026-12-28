@@ -19,11 +19,11 @@ from zoneinfo import ZoneInfo
 from app.core.database import get_postgres_connection
 from . import it_email
 from .repository import QUEUED_STATUSES, SETTING_KEYS, MembershipRepository, SyncLooksWrong
-from .rules import (DECISION_KINDS, DEFAULT_SETTINGS, VIP_TIERS, add_one_year, tier_progress,
+from .rules import (CHOICE_TIERS, DECISION_KINDS, DEFAULT_SETTINGS, VIP_TIERS, add_one_year, tier_progress,
                     evaluate_customer, fingerprint, latest_anniversary, minus_one_year,
                     strongest_exception,
                     qualified_tier, roll_valid_from, spend_window, thresholds_vnd,
-                    undated_finding, undated_key, window_stats, YEAR_DAYS)
+                    undated_finding, undated_key, window_stats, reject_tiers, YEAR_DAYS)
 from .tracking import build_year_view, classify_change, normalize_tier, parse_valid_from
 
 # Business dates are Vietnamese. The server and its timers run in UTC.
@@ -173,6 +173,15 @@ def _history_change(ev: Dict[str, Any]) -> Optional[str]:
     if ev['source'] in ('initial', 'backup'):
         return 'initial'
     return classify_change(ev['old_tier'], ev['new_tier']) or 'observed'
+
+
+def _instead_note(a: Dict[str, Any]) -> Optional[str]:
+    """For IT: why a rejected upgrade/downgrade moves to another tier."""
+    if a.get('status') != 'rejected' or not a.get('decided_tier'):
+        return None
+    word = 'Upgrade' if a['kind'] == 'UPGRADE' else 'Downgrade'
+    return (f"{word} to {(a.get('target_tier') or '').title()} not approved: "
+            f"{a['decided_tier'].title()} instead")
 
 
 class MembershipService:
@@ -402,16 +411,25 @@ class MembershipService:
         return {'success': True}
 
     def decide(self, alert_ids: List[int], decision: str, note: Optional[str], user: str,
-               today: Optional[date] = None) -> Dict[str, Any]:
+               today: Optional[date] = None, tier: Optional[str] = None) -> Dict[str, Any]:
         """
         Approve, reject or undo upgrades/downgrades (one or many).
 
         approve  -> APPROVED: goes in the next IT email.
-        reject   -> the tier is kept and Valid from moves on 12 months (to the
-                    latest anniversary on or before today). REJECTED: goes in
-                    the next IT email as "keep the tier, update Valid from".
-                    With no Valid from to move (no tier yet, or the first year
-                    still running) there is nothing for IT: RESOLVED now.
+        reject   -> what happens instead (user, 2026-12-28; no reason needed,
+                    ``note`` is optional):
+                    * ``tier`` empty or 'RENEW': renew. The tier is kept and
+                      Valid from moves on 12 months (to the latest anniversary
+                      on or before today). REJECTED: goes in the next IT email
+                      as "keep the tier, update Valid from". With no Valid
+                      from to move (no tier yet, or the first year still
+                      running) there is nothing for IT: RESOLVED now.
+                    * ``tier`` one of ``reject_tiers``: move to it instead (any
+                      tier but the current and the suggested one, above or
+                      below). REJECTED with
+                      decided_tier: goes in the next IT email on the Upgrade
+                      or Downgrade sheet. An alert that tier is not allowed
+                      for is skipped.
         undo     -> back to OPEN, if not emailed yet.
         """
         today = today or local_today()
@@ -424,8 +442,11 @@ class MembershipService:
             return {'success': True, 'updated': n, 'skipped': len(ids) - n}
         if decision not in ('approve', 'reject'):
             return {'success': False, 'error': 'decision must be approve, reject or undo'}
-        if decision == 'reject' and not note:
-            return {'success': False, 'error': 'A reason is required to reject'}
+        tier = normalize_tier(tier) if isinstance(tier, str) else None
+        if tier == 'RENEW':
+            tier = None
+        if decision == 'reject' and tier is not None and tier not in CHOICE_TIERS:
+            return {'success': False, 'error': f'Unknown tier: {tier}'}
         overrides = self.repo.valid_from_overrides()
         decisions = []
         for a in self.repo.get_alerts(ids):
@@ -433,6 +454,11 @@ class MembershipService:
                 continue
             if decision == 'approve':
                 decisions.append({'id': a['id'], 'status': 'approved'})
+                continue
+            if tier is not None:
+                if tier in reject_tiers(a['kind'], a.get('tier_now') or a.get('current_tier'),
+                                        a.get('target_tier')):
+                    decisions.append({'id': a['id'], 'status': 'rejected', 'decided_tier': tier})
                 continue
             cust = apply_override({'valid_from_raw': a.get('valid_from_raw')},
                                   overrides.get(int(a['customer_sid'])))
@@ -452,7 +478,8 @@ class MembershipService:
         overrides = self.repo.valid_from_overrides()
         items = []
         for a in self.repo.list_queue():
-            section = it_email.section_of(a['kind'], a['status'])
+            section = it_email.section_of(a['kind'], a['status'], a.get('decided_tier'),
+                                          a.get('tier_now') or a.get('current_tier'))
             if section is None:
                 continue
             sid = int(a['customer_sid'])
@@ -481,13 +508,15 @@ class MembershipService:
                                 else _iso(add_one_year(new_vf)) if section == 'valid_from' else None),
                 'kind': a['kind'], 'cust_code': a.get('cust_code'), 'name': a.get('name'),
                 'phone': a.get('phone'), 'current_tier': a.get('tier_now') or a.get('current_tier'),
-                'target_tier': a.get('target_tier'), 'valid_from': _iso(vf),
+                # A rejection that chose another tier sends that tier.
+                'target_tier': a.get('decided_tier') or a.get('target_tier'), 'valid_from': _iso(vf),
                 'rp_valid_from': a.get('valid_from_raw'), 'new_valid_from': _iso(new_vf),
                 # What Retail Pro shows now, as the workbook's "Current Valid
                 # from" (the tool's own date only when Retail Pro's is unreadable).
                 'current_valid_from': _iso(parse_valid_from(a.get('valid_from_raw')) or vf),
                 'approval_required': a.get('approval_required'),
-                'decided_by': a.get('decided_by'), 'note': a.get('status_note'),
+                'decided_by': a.get('decided_by'),
+                'note': a.get('status_note') or _instead_note(a),
             })
         return items
 
@@ -1089,8 +1118,9 @@ class MembershipService:
                     ON membership_alerts (status, kind)
             """)
             # Approve / reject, then one IT email (user, 2026-12-25).
+            # decided_tier: the tier a rejection chose instead (1.3.0).
             for col in ('decided_by TEXT', 'decided_at TIMESTAMPTZ', 'new_valid_from DATE',
-                        'it_email_id BIGINT', 'superseded_by_alert BIGINT'):
+                        'it_email_id BIGINT', 'superseded_by_alert BIGINT', 'decided_tier TEXT'):
                 cur.execute(f"ALTER TABLE membership_alerts ADD COLUMN IF NOT EXISTS {col}")
             cur.execute("ALTER TABLE membership_alerts DROP CONSTRAINT IF EXISTS membership_alerts_status_check")
             cur.execute("""
