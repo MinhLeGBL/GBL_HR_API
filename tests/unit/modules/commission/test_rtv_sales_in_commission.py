@@ -20,11 +20,11 @@ from app.modules.tracking_system.service import TrackingSystemService
 
 pytestmark = pytest.mark.rtv_sales
 
-ITEM = 802848595000169793
-EMP = 690044794000192360
+ITEM = 900000000000000303
+EMP = 900000000000000202
 
-CONVERTED = {'line_id': 803158076000158357, 'rtv_no': 2029, 'sale_date': '2026-12-10',
-             'store': 'RHN', 'employee_sid': EMP, 'employee_username': 'VY_BE',
+CONVERTED = {'line_id': 900000000000000101, 'rtv_no': 2029, 'sale_date': '2026-12-10',
+             'store': 'RHN', 'employee_sid': EMP, 'employee_username': 'SALES_TWO',
              'item_sid': ITEM, 'qty': 1.0, 'retail_ex_vat': 10_000_000.0,
              'entered_revenue': 8_000_000.0}
 
@@ -51,7 +51,7 @@ class TestRows:
         with patch.object(TrackingSystemService, 'rtv_sales', return_value=[CONVERTED]) as feed:
             (row,) = _repo().get_rtv_sale_rows(date(2026, 12, 1), date(2026, 12, 31))
         feed.assert_called_once_with(date(2026, 12, 1), date(2026, 12, 31))
-        assert row['EMPLOYEE_SID'] == str(EMP) and row['EMPLOYEE_USERNAME'] == 'VY_BE'
+        assert row['EMPLOYEE_SID'] == str(EMP) and row['EMPLOYEE_USERNAME'] == 'SALES_TWO'
         assert row['DOC_STORE_CODE'] == 'RHN' and row['STORE_CODE'] == 'RHN'
         assert row['BILL_NUMBER'] == 'RTV-2029' and row['BILL_SID'] is None
         assert row['SALE_DATE'] == pd.Timestamp('2026-12-10')
@@ -104,7 +104,7 @@ class TestAllSalesData:
         feed.assert_called_once_with(date(2026, 12, 1), date(2026, 12, 31))
         assert len(df) == 1
         r = df.iloc[0]
-        assert r['employee_username'] == 'VY_BE' and r['bill_number'] == 'RTV-2029'
+        assert r['employee_username'] == 'SALES_TWO' and r['bill_number'] == 'RTV-2029'
         assert r['employee_sid'] == str(EMP) and r['upc_clean'] == '235406'
 
 
@@ -113,14 +113,14 @@ def _oracle_equivalent():
     return {'SALE_ID': 1, 'UPC': '235406', 'BILL_NUMBER': 556, 'BILL_SID': 99,
             'DOC_STORE_CODE': 'RHN', 'SALE_DATE': pd.Timestamp('2026-12-10'),
             'SALE_TIME': '12:00:00', 'CUSTOMER_SID': None, 'EMPLOYEE_SID': EMP,
-            'EMPLOYEE_USERNAME': 'VY_BE', 'STORE_CODE': 'RHN', 'VENDOR_CODE': 'ABC',
+            'EMPLOYEE_USERNAME': 'SALES_TWO', 'STORE_CODE': 'RHN', 'VENDOR_CODE': 'ABC',
             'IS_JEWELRY': 0, 'CATEGORY': 'SHIRT', 'DEPARTMENT': 'WRTW', 'DISCOUNT_RATE': 0.2,
             'REVENUE_WITH_VAT': 8_800_000, 'REVENUE_BEFORE_VAT': 8_000_000, 'QTY_SOLD': 1}
 
 
 def test_a_converted_sale_earns_what_the_same_oracle_sale_would():
-    employees = [{'employee_code': 'GL178', 'employee_username': 'VY_BE',
-                  'personal_target': 10_000_000, 'full_name': 'Vy', 'store_code': 'RHN'}]
+    employees = [{'employee_code': 'EMP001', 'employee_username': 'SALES_TWO',
+                  'personal_target': 10_000_000, 'full_name': 'Sales Two', 'store_code': 'RHN'}]
 
     def commission(df):
         repo = MagicMock()

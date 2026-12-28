@@ -18,8 +18,8 @@ from app.modules.tracking_system.service import (
 PG = 'app.modules.tracking_system.service.get_postgres_connection'
 ORA = 'app.modules.tracking_system.service.get_oracle_connection'
 
-BIG = 803158076000158357          # > 2**53: must survive as a string
-EMP = 690044794000192360
+BIG = 900000000000000101          # > 2**53: must survive as a string
+EMP = 900000000000000202
 TODAY = date(2026, 12, 28)
 
 
@@ -60,7 +60,7 @@ RTV_ROW = {'line_id': BIG, 'voucher_id': BIG + 1, 'rtv_no': 2029, 'rtv_date': '2
            'department': 'WJEW', 'season': 'PF27', 'qty': 1, 'retail_price': 395000000,
            'retail_ex_vat': 365740740.7407, 'cost': 180000000, 'slipped_from': 'RHN'}
 STORES = [{'store_code': s} for s in ('HQ', 'RWD', 'RWR', 'RHN')]
-EMPLOYEES = [{'employee_sid': EMP, 'username': 'VY_BE', 'name': 'Be Thuy Vy', 'base_store': 'RHN'}]
+EMPLOYEES = [{'employee_sid': EMP, 'username': 'SALES_TWO', 'name': 'Sales Two', 'base_store': 'RHN'}]
 
 
 def _line(**kw):
@@ -130,8 +130,8 @@ class TestOptions:
         with patch(ORA, return_value=conn):
             r = svc.rtv_options()
         assert r['stores'] == ['HQ', 'RWD', 'RWR', 'RHN']
-        assert r['employees'] == [{'employee_sid': str(EMP), 'username': 'VY_BE',
-                                   'name': 'Be Thuy Vy', 'base_store': 'RHN'}]
+        assert r['employees'] == [{'employee_sid': str(EMP), 'username': 'SALES_TWO',
+                                   'name': 'Sales Two', 'base_store': 'RHN'}]
 
 
 class TestImport:
@@ -151,7 +151,7 @@ class TestImport:
         row = dict(zip(cols, vals))
         assert row['line_id'] == BIG and row['voucher_id'] == BIG + 1 and row['item_sid'] == BIG + 2
         assert row['store'] == 'RHN' and row['employee_sid'] == EMP
-        assert row['employee_username'] == 'VY_BE' and row['employee_name'] == 'Be Thuy Vy'
+        assert row['employee_username'] == 'SALES_TWO' and row['employee_name'] == 'Sales Two'
         assert row['sale_date'] == date(2026, 12, 10) and row['rtv_no'] == 2029
         assert row['qty'] == 1 and row['entered_revenue'] == Decimal('300000000')
         assert row['retail_ex_vat'] == 365740740.74
@@ -220,7 +220,7 @@ class TestListAndDelete:
 
     def test_list_sends_sids_as_strings(self, svc):
         row = (1, BIG, BIG + 1, 2029, date(2026, 12, 14), date(2026, 12, 10), 'RHN', EMP,
-               'VY_BE', 'Be Thuy Vy', BIG + 2, '235406', 'TED-PF27-WJEW-EAR', 'EARRING',
+               'SALES_TWO', 'Sales Two', BIG + 2, '235406', 'TED-PF27-WJEW-EAR', 'EARRING',
                'TED MUEHLING', 'WJEW', 'PF27', Decimal('1'), Decimal('395000000'),
                Decimal('365740740.74'), Decimal('300000000'), None)
         pg, _ = _pg(fetchall=[row])
@@ -240,7 +240,7 @@ class TestListAndDelete:
 
 class TestFeeds:
 
-    ROW = (BIG, 2029, date(2026, 12, 10), 'RHN', EMP, 'VY_BE', BIG + 2, Decimal('1'),
+    ROW = (BIG, 2029, date(2026, 12, 10), 'RHN', EMP, 'SALES_TWO', BIG + 2, Decimal('1'),
            Decimal('365740740.74'), Decimal('300000000'))
 
     def test_commission_reads_the_period_only(self, svc):
@@ -248,7 +248,7 @@ class TestFeeds:
         with patch(PG, return_value=pg):
             r = svc.rtv_sales(date(2026, 12, 1), date(2026, 12, 31))
         assert r == [{'line_id': BIG, 'rtv_no': 2029, 'sale_date': '2026-12-10', 'store': 'RHN',
-                      'employee_sid': EMP, 'employee_username': 'VY_BE', 'item_sid': BIG + 2,
+                      'employee_sid': EMP, 'employee_username': 'SALES_TWO', 'item_sid': BIG + 2,
                       'qty': 1.0, 'retail_ex_vat': 365740740.74, 'entered_revenue': 300000000.0}]
         sql, binds = cur.execute.call_args.args
         assert 'WHERE sale_date BETWEEN %s AND %s' in sql

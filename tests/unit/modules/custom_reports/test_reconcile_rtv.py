@@ -13,7 +13,7 @@ import pytest
 from app.modules.custom_reports import engine
 from app.modules.custom_reports.queries import EngineQueries
 
-ITEM = 802848595000169793
+ITEM = 900000000000000303
 
 PRODUCT = {'item_sid': ITEM, 'alu': 'TED-PF27-WJEW-EAR', 'brand': 'TED MUEHLING',
            'description': 'EARRING', 'season': 'PF27', 'gender': 'W', 'department': 'JEW',
@@ -22,7 +22,7 @@ PRODUCT = {'item_sid': ITEM, 'alu': 'TED-PF27-WJEW-EAR', 'brand': 'TED MUEHLING'
 
 def conv(**over):
     return {'line_id': 1, 'rtv_no': 2029, 'sale_date': '2026-12-10', 'store': 'RHN',
-            'employee_sid': 9, 'employee_username': 'VY_BE', 'item_sid': ITEM, 'qty': 1.0,
+            'employee_sid': 9, 'employee_username': 'SALES_TWO', 'item_sid': ITEM, 'qty': 1.0,
             'retail_ex_vat': 365_740_740.74, 'entered_revenue': 300_000_000.0, **over}
 
 
