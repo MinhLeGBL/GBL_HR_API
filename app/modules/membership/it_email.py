@@ -13,8 +13,9 @@ Sections, in this order (user, 2026-12-25):
                       membership year now beginning (latest anniversary)
   renew               RENEW (approved automatically): keep the tier, new Valid from
   extend              rejected UPGRADE/DOWNGRADE, renewed: keep the tier, new Valid from
-                      (rejected with a decided_tier instead: the Downgrade sheet
-                      for an upgrade, the Upgrade sheet for a downgrade, 1.3.0)
+                      (rejected with a decided_tier instead: the Upgrade or
+                      Downgrade sheet, by whether that tier is above or below
+                      the current one, 1.3.0)
   review              REVIEW_MOVED: a user moved the review date; set Valid from
                       to the new review date - 1 year
   valid_from          VALID_FROM_UPDATE (approved automatically): keep the tier;
@@ -30,7 +31,7 @@ from typing import Any, Dict, List, Optional
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 
-from .tracking import parse_valid_from
+from .tracking import TIER_RANK, parse_valid_from
 
 SECTIONS = ('upgrade', 'downgrade', 'renew', 'extend', 'review', 'valid_from', 'missing_valid_from')
 
@@ -50,13 +51,15 @@ _REASONS = {
 }
 
 
-def section_of(kind: str, status: str, decided_tier: Optional[str] = None) -> Optional[str]:
+def section_of(kind: str, status: str, decided_tier: Optional[str] = None,
+               current_tier: Optional[str] = None) -> Optional[str]:
     """Which list a queued alert belongs in; None if it needs no IT action. A
-    rejection that chose another tier moves the other way: a rejected upgrade
-    downgrades, a rejected downgrade upgrades."""
+    rejection that chose another tier goes on the Upgrade or Downgrade sheet,
+    by whether that tier is above or below the current one."""
     if status == 'rejected':
         if decided_tier:
-            return {'UPGRADE': 'downgrade', 'DOWNGRADE': 'upgrade'}.get(kind, 'extend')
+            up = TIER_RANK.get(decided_tier, 0) > TIER_RANK.get(current_tier, 0)
+            return 'upgrade' if up else 'downgrade'
         return 'extend'
     return {'UPGRADE': 'upgrade', 'DOWNGRADE': 'downgrade', 'RENEW': 'renew',
             'REVIEW_MOVED': 'review', 'MISSING_VALID_FROM': 'missing_valid_from',

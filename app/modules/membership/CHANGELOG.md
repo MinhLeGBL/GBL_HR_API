@@ -13,24 +13,29 @@ to a specific tier".
 
 - **`POST /alerts/decision` takes `tier`** (reject only):
   - `RENEW` or empty: the old rejection. The tier is kept and Valid from moves on.
-  - A tier from `rules.reject_tiers(kind, current_tier)`: below the current tier for
-    a rejected UPGRADE, above it for a rejected DOWNGRADE (Member, Gold, Diamond).
-    Stored as the new column `membership_alerts.decided_tier`, status `rejected`.
+  - A tier from `rules.reject_tiers(kind, current_tier, target_tier)`: any of Member,
+    Gold, Diamond except the current tier and the suggested one, above or below. So a
+    rejected Member → Diamond upgrade can upgrade to Gold instead, and a rejected
+    Diamond → Member downgrade can downgrade to Gold (user: "its posible to have a
+    different upgrade option to a different tier from the suggestion" … "same with
+    downgrade"). Stored as the new column `membership_alerts.decided_tier`, status
+    `rejected`.
   - An alert the tier is not allowed for (in bulk) is skipped and counted in `skipped`.
   - An unknown tier is refused.
   - **`note` is optional now.** "A reason is required to reject" is gone.
-- **IT email:** a rejection with a `decided_tier` goes on the **Downgrade** sheet (a
-  rejected upgrade) or the **Upgrade** sheet (a rejected downgrade). New tier is the
+- **IT email:** a rejection with a `decided_tier` goes on the **Upgrade** or
+  **Downgrade** sheet by whether that tier is above or below the current one
+  (`section_of(kind, status, decided_tier, current_tier)`). New tier is the
   chosen one; the Valid from rules of those sheets apply (downgrade: the membership
   year now beginning; upgrade: the day sent). The Note defaults to
   "Upgrade to Diamond not approved: Member instead". After sending it waits as Sent
   to IT and resolves as `tier_updated` once Retail Pro shows the change.
-- **A downgrade chosen instead still declines the upgrade** for 365 days
+- **Another tier chosen instead still declines the suggested upgrade** for 365 days
   (`declined_upgrades`), so the same bills do not raise it again from the lower tier.
 - Undo, and an alert raised again, clear `decided_tier`.
 - **Migration:** `ALTER TABLE membership_alerts ADD COLUMN IF NOT EXISTS decided_tier TEXT`
   in `init_database()`. Run it after the deploy.
-- Tests: new `test_reject_choice.py` (21). `test_reject_needs_a_reason` became
+- Tests: new `test_reject_choice.py` (26). `test_reject_needs_a_reason` became
   `test_reject_needs_no_reason`; the route test passes `tier`.
 
 ## [1.2.0] — 2026-12-27

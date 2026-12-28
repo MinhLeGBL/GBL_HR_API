@@ -176,7 +176,7 @@ def _history_change(ev: Dict[str, Any]) -> Optional[str]:
 
 
 def _instead_note(a: Dict[str, Any]) -> Optional[str]:
-    """For IT: why a rejected upgrade/downgrade moves the other way."""
+    """For IT: why a rejected upgrade/downgrade moves to another tier."""
     if a.get('status') != 'rejected' or not a.get('decided_tier'):
         return None
     word = 'Upgrade' if a['kind'] == 'UPGRADE' else 'Downgrade'
@@ -424,11 +424,12 @@ class MembershipService:
                       as "keep the tier, update Valid from". With no Valid
                       from to move (no tier yet, or the first year still
                       running) there is nothing for IT: RESOLVED now.
-                    * ``tier`` one of ``reject_tiers``: move the other way (an
-                      upgrade rejected -> downgrade to it, a downgrade rejected
-                      -> upgrade to it). REJECTED with decided_tier: goes in
-                      the next IT email on the Downgrade / Upgrade sheet. An
-                      alert that tier is not allowed for is skipped.
+                    * ``tier`` one of ``reject_tiers``: move to it instead (any
+                      tier but the current and the suggested one, above or
+                      below). REJECTED with
+                      decided_tier: goes in the next IT email on the Upgrade
+                      or Downgrade sheet. An alert that tier is not allowed
+                      for is skipped.
         undo     -> back to OPEN, if not emailed yet.
         """
         today = today or local_today()
@@ -455,7 +456,8 @@ class MembershipService:
                 decisions.append({'id': a['id'], 'status': 'approved'})
                 continue
             if tier is not None:
-                if tier in reject_tiers(a['kind'], a.get('tier_now') or a.get('current_tier')):
+                if tier in reject_tiers(a['kind'], a.get('tier_now') or a.get('current_tier'),
+                                        a.get('target_tier')):
                     decisions.append({'id': a['id'], 'status': 'rejected', 'decided_tier': tier})
                 continue
             cust = apply_override({'valid_from_raw': a.get('valid_from_raw')},
@@ -476,7 +478,8 @@ class MembershipService:
         overrides = self.repo.valid_from_overrides()
         items = []
         for a in self.repo.list_queue():
-            section = it_email.section_of(a['kind'], a['status'], a.get('decided_tier'))
+            section = it_email.section_of(a['kind'], a['status'], a.get('decided_tier'),
+                                          a.get('tier_now') or a.get('current_tier'))
             if section is None:
                 continue
             sid = int(a['customer_sid'])

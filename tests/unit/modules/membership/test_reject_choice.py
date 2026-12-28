@@ -4,8 +4,10 @@ user 2026-12-28): "user doesnt need to type a reason for rejection but rather
 has 2 option, renew, upgrade / downgrade depends on the proposal".
 
   * Renew: keep the tier, Valid from moves on (the old rejection).
-  * Rejecting an UPGRADE can downgrade, a DOWNGRADE can upgrade, to a tier the
-    user picks. It goes to IT on the Downgrade / Upgrade sheet with that tier.
+  * Or any other tier, above or below, except the one suggested ("its posible
+    to have a different upgrade option to a different tier from the
+    suggestion" ... "same with downgrade"). It goes to IT on the Upgrade or
+    Downgrade sheet, by whether it is above or below the current tier.
 """
 from datetime import date
 from io import BytesIO
@@ -43,17 +45,18 @@ def svc():
 
 class TestChoices:
 
-    @pytest.mark.parametrize('kind,tier,expected', [
-        ('UPGRADE', 'GOLD', ['MEMBER']),
-        ('UPGRADE', 'DIAMOND', ['MEMBER', 'GOLD']),
-        ('UPGRADE', 'MEMBER', []),          # nothing below Member: renew only
-        ('UPGRADE', None, []),
-        ('DOWNGRADE', 'GOLD', ['DIAMOND']),
-        ('DOWNGRADE', 'DIAMOND', []),       # nothing above Diamond: renew only
-        ('RENEW', 'GOLD', []),
+    @pytest.mark.parametrize('kind,tier,target,expected', [
+        ('UPGRADE', 'GOLD', 'DIAMOND', ['MEMBER']),
+        ('UPGRADE', 'MEMBER', 'DIAMOND', ['GOLD']),            # a smaller upgrade
+        ('UPGRADE', 'MEMBER', 'GOLD', ['DIAMOND']),            # a bigger one
+        ('UPGRADE', None, 'GOLD', ['MEMBER', 'DIAMOND']),
+        ('DOWNGRADE', 'DIAMOND', 'MEMBER', ['GOLD']),          # a smaller downgrade
+        ('DOWNGRADE', 'DIAMOND', 'GOLD', ['MEMBER']),          # a bigger one
+        ('DOWNGRADE', 'GOLD', 'MEMBER', ['DIAMOND']),          # or an upgrade
+        ('RENEW', 'GOLD', 'GOLD', []),
     ])
-    def test_the_other_direction_only(self, kind, tier, expected):
-        assert reject_tiers(kind, tier) == expected
+    def test_any_tier_but_the_current_and_the_suggested(self, kind, tier, target, expected):
+        assert reject_tiers(kind, tier, target) == expected
 
 
 class TestDecide:
@@ -78,8 +81,14 @@ class TestDecide:
         assert svc.repo.record_decisions.call_args[0][0] == [
             {'id': 1, 'status': 'rejected', 'new_valid_from': date(2026, 12, 1)}]
 
+    def test_a_different_upgrade_than_suggested(self, svc):
+        svc.repo.get_alerts.return_value = [_alert(tier='MEMBER', target='DIAMOND')]
+        svc.decide([1], 'reject', None, 'u', TODAY, tier='GOLD')
+        assert svc.repo.record_decisions.call_args[0][0] == [
+            {'id': 1, 'status': 'rejected', 'decided_tier': 'GOLD'}]
+
     def test_a_tier_not_allowed_for_an_alert_skips_it(self, svc):
-        # In bulk: Member is below Gold (allowed) but not below... a Member.
+        # In bulk: Member for a Gold (allowed), not for a Member or toward the suggestion.
         svc.repo.get_alerts.return_value = [
             _alert(1), _alert(2, tier='MEMBER', target='GOLD'),
             _alert(3, kind='DOWNGRADE', target='MEMBER')]
@@ -94,12 +103,14 @@ class TestDecide:
 
 class TestItEmail:
 
-    @pytest.mark.parametrize('kind,decided,section', [
-        ('UPGRADE', 'MEMBER', 'downgrade'), ('DOWNGRADE', 'DIAMOND', 'upgrade'),
-        ('UPGRADE', None, 'extend'),
+    @pytest.mark.parametrize('kind,current,decided,section', [
+        ('UPGRADE', 'GOLD', 'MEMBER', 'downgrade'), ('UPGRADE', 'MEMBER', 'GOLD', 'upgrade'),
+        ('UPGRADE', None, 'MEMBER', 'upgrade'),
+        ('DOWNGRADE', 'GOLD', 'DIAMOND', 'upgrade'), ('DOWNGRADE', 'DIAMOND', 'GOLD', 'downgrade'),
+        ('UPGRADE', 'GOLD', None, 'extend'),
     ])
-    def test_section(self, kind, decided, section):
-        assert it_email.section_of(kind, 'rejected', decided) == section
+    def test_section(self, kind, current, decided, section):
+        assert it_email.section_of(kind, 'rejected', decided, current) == section
 
     def test_the_queue_sends_the_chosen_tier(self, svc):
         svc.repo.list_queue.return_value = [
