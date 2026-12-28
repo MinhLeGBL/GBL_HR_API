@@ -1,9 +1,21 @@
 [Unit]
-Description=Run GBL CRM RFM recompute daily at 03:00
+Description=Run GBL CRM RFM recompute + membership sync daily at 02:00 Vietnam time
 Requires=gbl-crm-recompute.service
 
 [Timer]
-OnCalendar=*-*-* 03:00:00
+# 19:00 UTC == 02:00 in Asia/Ho_Chi_Minh (UTC+7), the server clock being UTC.
+# Expressed in UTC rather than with an OnCalendar timezone suffix so it works on
+# systemd older than v252 (same as gbl-periodic-report.timer).
+#
+# 02:00 local (user, 2026-12-25; was 03:00 UTC = 10:00 local): the shops are
+# closed, so the membership sync dates what it sees to the previous day
+# (MembershipService.sync_effective_date) and a day's tier edits land on that
+# day — a month-end edit stays in its month.
+#
+# ⚠ deploy.yml does not install timers. After changing this file, on the server:
+#   sudo cp scripts/jobs/systemd/gbl-crm-recompute.timer /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl restart gbl-crm-recompute.timer
+OnCalendar=*-*-* 19:00:00
 Persistent=true
 
 [Install]

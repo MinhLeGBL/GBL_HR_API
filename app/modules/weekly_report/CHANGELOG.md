@@ -1018,3 +1018,31 @@ overwriting an edited row on deploy would be worse than the stale sentence.
 - The workbook is untouched — `excel.SHEET_NAMES` is still WTD/MTD/YTD, and
   the page still has every tab.
 - Full suite: **1535 passed** (367 in this module, up from 358).
+
+## 0.21.0 — 2026-12-22
+
+User request: the exported workbook — the page's download AND the email
+attachment, which are the same file from `excel.build_workbook_bytes` — no
+longer carries item-return data. The page (`/run` payload, tabs, tables) keeps
+every return figure; only the workbook drops them.
+
+### Changed
+- `excel.EXPORT_EXCLUDED_METRICS = {'returns_value', 'qty_returned'}`;
+  `METRIC_COLUMNS` skips them, so the WTD/MTD/YTD sheets show six metrics per
+  block (Sales, Qty sold, Bills, Avg price, Avg txn, Discount %) instead of
+  eight.
+- `Raw Data` drops `Return net` and `Qty returned` (8 columns, was 10).
+  Its `Sale net` is sales BEFORE returns, so it will not sum to the period
+  sheets' Sales — those stay net of returns, unchanged.
+- Already-stored runs keep the workbook they were built with; the next run
+  (or a regenerate) uses the new layout.
+- No frontend change: the page downloads the stored file.
+
+### Tests
+- `test_excel.py`: fixture's prior-year sales raised so the delta block still
+  has an unfavourable move to colour (returns used to provide it);
+  `TestReturnsAreNotExported` +4 (+2 parametrised runs).
+- `tests/unit/scripts/test_periodic_report.py`: the metric-count/unit tests now
+  expect six columns; the inverted-metric test accepts excluded metrics.
+- Full suite: **1693 passed**. Checked on a real workbook (as of 2026-12-21,
+  read-only Oracle): no return header on any sheet.

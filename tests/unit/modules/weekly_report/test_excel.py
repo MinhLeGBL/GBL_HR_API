@@ -28,7 +28,11 @@ FIRST_DELTA = FIRST_CURRENT + 2 * WIDTH
 
 def _dept_row(day, store, dept):
     return {'day': day, 'store_code': store, 'store_name': f'Store {store}',
-            'department': dept, 'sale_net': Decimal('5000000'),
+            'department': dept,
+            # Prior year sold more, so Sales falls and the delta block has an
+            # unfavourable (red) move to test — returns used to supply it, but
+            # they are no longer exported (0.21.0).
+            'sale_net': Decimal('5000000') if day.year >= 2026 else Decimal('6000000'),
             'return_net': Decimal('100000'), 'sale_gross': Decimal('6000000'),
             'qty_sold': Decimal('3'), 'qty_returned': Decimal('1'),
             'dept_bills': 2}
@@ -387,3 +391,37 @@ class TestWtdNoteOnAFiftyThreeWeekYear:
 
     def test_an_ordinary_week_still_says_SAME(self, workbook):
         assert 'SAME ISO week' in workbook['WTD']['A3'].value
+
+
+class TestReturnsAreNotExported:
+    """User, 2026-12-22: the page keeps the return figures; the workbook
+    (download and email attachment) leaves them out."""
+
+    def test_no_return_metric_in_the_columns(self):
+        keys = [k for _l, k, _u in METRIC_COLUMNS]
+        assert 'returns_value' not in keys and 'qty_returned' not in keys
+        assert keys[0] == 'total_sales'
+
+    def test_no_period_sheet_header_mentions_returns(self, sheet):
+        # Not max_column: other tests read cells to the right of the table in
+        # this shared workbook, which creates them.
+        last = 2 + 3 * WIDTH
+        headers = [str(sheet.cell(6, c).value or '') for c in range(1, last + 1)]
+        assert not [h for h in headers if 'return' in h.lower()], headers
+        assert all(headers[2:]) and sheet.cell(6, last + 1).value is None
+
+    def test_raw_data_has_no_return_columns(self, workbook):
+        ws = workbook['Raw Data']
+        headers = [ws.cell(1, c).value for c in range(1, ws.max_column + 1)]
+        assert headers == ['Day', 'Store code', 'Store name', 'Department',
+                           'Sale net (VND, ex-VAT)', 'Sale gross (VND, list, ex-VAT)',
+                           'Qty sold', 'Bills containing dept']
+        assert ws.cell(2, 7).value == 3 and ws.cell(2, 8).value == 2
+
+    def test_sales_stay_net_of_returns(self, workbook):
+        ws = workbook['WTD']
+        grand = next(r for r in range(7, ws.max_row + 1)
+                     if ws.cell(r, 1).value == 'ALL STORES')
+        sales = ws.cell(grand, FIRST_CURRENT).value
+        # 7 days x 2 stores x 2 depts x (5,000,000 - 100,000)
+        assert sales == 7 * 4 * (5_000_000 - 100_000)

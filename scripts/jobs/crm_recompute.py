@@ -6,6 +6,7 @@ data from Oracle, scores via the luxury hybrid RFM model, and writes the
 results to PostgreSQL (crm_customer_scores + crm_segment_snapshots).
 
 Designed to run daily via systemd timer (see scripts/jobs/systemd/).
+Since crm 1.3.0 it also runs the membership tier sync first (see main()).
 Can also be triggered manually or via POST /api/v1/crm/admin/recompute.
 
 Usage:
@@ -203,8 +204,40 @@ def recompute() -> dict:
     return summary
 
 
+def run_membership() -> dict:
+    """
+    Membership daily run (membership 1.0.0): record tier changes, then check
+    every customer against the policy and raise alerts. Retail Pro overwrites
+    CUSTOMER.INFO1 in place, so a change that is not captured before the next
+    overwrite is lost for good — this is the only place tier history is kept.
+    Changes are dated the day the sync sees them.
+    """
+    from app.modules.membership import MembershipService
+    return MembershipService().run_daily()
+
+
 def main():
     print(f'CRM RFM Recompute — starting (FLASK_ENV={env})\n')
+
+    # Membership first and independently: it is cheap, and a failure in the
+    # RFM pipeline must not cost a day of tier history (nor the reverse).
+    m = run_membership()
+    membership_failed = not m['success']
+    sync, ev = m.get('sync', {}), m.get('evaluate', {})
+    if sync.get('success'):
+        print(f'  Membership sync {sync["date"]}: {sync["customers"]:,} customers read, '
+              f'{sync["changes"]:,} changes recorded '
+              f'(initial {sync["initial"]}, up {sync["upgrades"]}, down {sync["downgrades"]}, '
+              f'other {sync["other"]})')
+    else:
+        print(f'  ERROR (membership sync): {sync.get("error")}', file=sys.stderr)
+    if ev.get('success'):
+        print(f'  Membership policy check: {ev["findings"]:,} findings {ev["by_kind"]} — '
+              f'alerts created {ev["created"]}, refreshed {ev["refreshed"]}, '
+              f'resolved {ev["resolved"]}\n')
+    else:
+        print(f'  ERROR (membership policy check): {ev.get("error")}\n', file=sys.stderr)
+
     try:
         summary = recompute()
     except Exception as e:
@@ -220,6 +253,9 @@ def main():
     for seg in SEGMENTS:
         count = summary['segment_counts'].get(seg, 0)
         print(f'    {seg:12s}: {count:,}')
+
+    if membership_failed:
+        sys.exit(1)
 
 
 if __name__ == '__main__':

@@ -8,6 +8,16 @@ import pandas as pd
 from unittest.mock import patch, MagicMock
 
 from app.modules.commission.repository import CommissionRepository
+from app.modules.account_payable import AccountPayableService
+
+
+@pytest.fixture(autouse=True)
+def no_ap_run():
+    """3.3.0: withholding asks Account Payable for month-end balances. These
+    tests cover the fallback (no AP run → REF/oldest-first guess) unless
+    they patch it themselves."""
+    with patch.object(AccountPayableService, 'owed_at_month_end', return_value=None) as m:
+        yield m
 
 
 @patch("app.modules.commission.repository.CommissionQueries")
@@ -588,3 +598,58 @@ class TestCommissionRepository:
         bills, _payments = CommissionRepository._replay_charge_ledger(events)
         assert bills['A']['remaining'] == 100
         assert bills['B']['remaining'] == 0
+
+
+# ---------------------------------------------------------------------- #
+#  3.3.0 — withholding uses Account Payable's assigned payments
+# ---------------------------------------------------------------------- #
+
+def _unpaid_cursor(rows):
+    cur = MagicMock()
+    cur.description = [
+        ('CUSTOMER_SID',), ('DOC_SID',), ('DOC_NO',), ('CHARGE_AMOUNT',),
+        ('POST_DATE',), ('REF_SALE_SID',), ('SALE_TOTAL_AMT',), ('POST_MONTH',),
+    ]
+    cur.fetchall.return_value = rows
+    conn = MagicMock()
+    conn.cursor.return_value.__enter__ = MagicMock(return_value=cur)
+    conn.cursor.return_value.__exit__ = MagicMock(return_value=False)
+    return conn
+
+
+@patch("app.modules.commission.repository.get_oracle_connection")
+def test_unpaid_bills_take_month_end_balance_from_account_payable(mock_get_conn, no_ap_run):
+    from datetime import datetime
+    A, B, C = '300000000000000001', '300000000000000002', '300000000000000003'
+    mock_get_conn.return_value = _unpaid_cursor([
+        # A: 40M of a 50M sale on charge; AP says 10M still owed at month-end.
+        ('9', int(A), '1', 40_000_000, datetime(2026, 4, 1), None, 50_000_000, '2026-04'),
+        # B: AP has not seen it yet — nothing assigned, the full charge is owed.
+        ('9', int(B), '2', 20_000_000, datetime(2026, 4, 2), None, 20_000_000, '2026-04'),
+        # C: AP says paid off by month-end.
+        ('9', int(C), '3', 5_000_000, datetime(2026, 4, 3), None, 5_000_000, '2026-04'),
+        # A no-REF payment the old guess would have spread oldest-first: ignored.
+        ('9', 800, '4', -45_000_000, datetime(2026, 4, 20), None, 0, '2026-04'),
+    ])
+    no_ap_run.return_value = {A: 10_000_000, C: 0}
+
+    result = CommissionRepository().get_unpaid_bill_amounts(2026, 4)
+
+    no_ap_run.assert_called_once_with(2026, 4)
+    assert set(result) == {A, B}
+    assert result[A]['remaining_unpaid'] == 10_000_000
+    assert result[A]['unpaid_ratio'] == 0.2          # 10M of a 50M sale
+    assert result[B]['remaining_unpaid'] == 20_000_000
+    assert result[B]['unpaid_ratio'] == 1.0
+
+
+@patch("app.modules.commission.repository.get_oracle_connection")
+def test_ap_balance_never_exceeds_the_charge(mock_get_conn, no_ap_run):
+    from datetime import datetime
+    A = '300000000000000009'
+    mock_get_conn.return_value = _unpaid_cursor([
+        ('9', int(A), '1', 10_000_000, datetime(2026, 4, 1), None, 10_000_000, '2026-04'),
+    ])
+    no_ap_run.return_value = {A: 99_000_000}
+    result = CommissionRepository().get_unpaid_bill_amounts(2026, 4)
+    assert result[A]['remaining_unpaid'] == 10_000_000

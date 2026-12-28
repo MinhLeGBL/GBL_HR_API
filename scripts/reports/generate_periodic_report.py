@@ -62,7 +62,8 @@ from app.modules.weekly_report.aggregate import (  # noqa: E402,F401
     LOWER_IS_BETTER, METRICS, ZERO, ZERO_METRICS, _COMPONENTS, aggregate,
     blank as _blank, delta as _delta, metrics as _metrics)
 from app.modules.weekly_report.excel import (  # noqa: E402,F401
-    BAD_COLOUR, COUNT_FORMAT, METRIC_COLUMNS, MONEY_1DP_FORMAT, MONEY_FORMAT,
+    BAD_COLOUR, COUNT_FORMAT, EXPORT_EXCLUDED_METRICS, METRIC_COLUMNS,
+    MONEY_1DP_FORMAT, MONEY_FORMAT,
     PCT_FORMAT, POINT_FORMAT, _UNIT_FORMAT, build_workbook)
 from app.modules.weekly_report.period import (  # noqa: E402,F401
     DEPT_MERGE, UNKNOWN_DEPT, fetch_span, merge_department, period_windows,
