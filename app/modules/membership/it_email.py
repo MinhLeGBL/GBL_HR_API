@@ -12,7 +12,9 @@ Sections, in this order (user, 2026-12-25):
   downgrade           approved DOWNGRADE: new tier, Valid from = the start of the
                       membership year now beginning (latest anniversary)
   renew               RENEW (approved automatically): keep the tier, new Valid from
-  extend              rejected UPGRADE/DOWNGRADE: keep the tier, new Valid from
+  extend              rejected UPGRADE/DOWNGRADE, renewed: keep the tier, new Valid from
+                      (rejected with a decided_tier instead: the Downgrade sheet
+                      for an upgrade, the Upgrade sheet for a downgrade, 1.3.0)
   review              REVIEW_MOVED: a user moved the review date; set Valid from
                       to the new review date - 1 year
   valid_from          VALID_FROM_UPDATE (approved automatically): keep the tier;
@@ -48,9 +50,13 @@ _REASONS = {
 }
 
 
-def section_of(kind: str, status: str) -> Optional[str]:
-    """Which list a queued alert belongs in; None if it needs no IT action."""
+def section_of(kind: str, status: str, decided_tier: Optional[str] = None) -> Optional[str]:
+    """Which list a queued alert belongs in; None if it needs no IT action. A
+    rejection that chose another tier moves the other way: a rejected upgrade
+    downgrades, a rejected downgrade upgrades."""
     if status == 'rejected':
+        if decided_tier:
+            return {'UPGRADE': 'downgrade', 'DOWNGRADE': 'upgrade'}.get(kind, 'extend')
         return 'extend'
     return {'UPGRADE': 'upgrade', 'DOWNGRADE': 'downgrade', 'RENEW': 'renew',
             'REVIEW_MOVED': 'review', 'MISSING_VALID_FROM': 'missing_valid_from',

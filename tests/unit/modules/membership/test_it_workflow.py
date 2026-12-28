@@ -366,9 +366,13 @@ class TestDecide:
         assert svc.repo.record_decisions.call_args[0][0] == [
             {'id': 1, 'status': 'resolved', 'resolution': 'rejected'}]
 
-    def test_reject_needs_a_reason(self, svc):
-        assert 'reason' in svc.decide([1], 'reject', '  ', 'u', TODAY)['error']
-        svc.repo.record_decisions.assert_not_called()
+    def test_reject_needs_no_reason(self, svc):
+        # 1.3.0 (user, 2026-12-28): the popup offers choices, no typed reason.
+        svc.repo.get_alerts.return_value = [_alert(1, vf='01-Dec-25')]
+        svc.repo.record_decisions.return_value = 1
+        assert svc.decide([1], 'reject', '  ', 'u', TODAY)['updated'] == 1
+        decisions, note, _ = svc.repo.record_decisions.call_args[0]
+        assert decisions[0]['status'] == 'rejected' and note is None
 
     @pytest.mark.parametrize('alert', [
         _alert(1, status='approved'), _alert(1, kind='RENEW'), _alert(1, kind='AT_RISK')])

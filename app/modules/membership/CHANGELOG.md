@@ -3,6 +3,36 @@
 All notable changes to this module. Versioning per
 [CLAUDE.md → Branch & Version Conventions](../../../CLAUDE.md).
 
+## [1.3.0] — 2026-12-28
+
+**Rejecting an upgrade or downgrade picks what happens instead; no reason is typed.**
+The user said: "now user doesnt need to type a reason for rejection but rather has 2
+option, renew, upgrade / downgrade depends on the proposal, if propose to upgrade
+then the rejection can suggest renew and downgrade, and user can select downgrade
+to a specific tier".
+
+- **`POST /alerts/decision` takes `tier`** (reject only):
+  - `RENEW` or empty: the old rejection. The tier is kept and Valid from moves on.
+  - A tier from `rules.reject_tiers(kind, current_tier)`: below the current tier for
+    a rejected UPGRADE, above it for a rejected DOWNGRADE (Member, Gold, Diamond).
+    Stored as the new column `membership_alerts.decided_tier`, status `rejected`.
+  - An alert the tier is not allowed for (in bulk) is skipped and counted in `skipped`.
+  - An unknown tier is refused.
+  - **`note` is optional now.** "A reason is required to reject" is gone.
+- **IT email:** a rejection with a `decided_tier` goes on the **Downgrade** sheet (a
+  rejected upgrade) or the **Upgrade** sheet (a rejected downgrade). New tier is the
+  chosen one; the Valid from rules of those sheets apply (downgrade: the membership
+  year now beginning; upgrade: the day sent). The Note defaults to
+  "Upgrade to Diamond not approved: Member instead". After sending it waits as Sent
+  to IT and resolves as `tier_updated` once Retail Pro shows the change.
+- **A downgrade chosen instead still declines the upgrade** for 365 days
+  (`declined_upgrades`), so the same bills do not raise it again from the lower tier.
+- Undo, and an alert raised again, clear `decided_tier`.
+- **Migration:** `ALTER TABLE membership_alerts ADD COLUMN IF NOT EXISTS decided_tier TEXT`
+  in `init_database()`. Run it after the deploy.
+- Tests: new `test_reject_choice.py` (21). `test_reject_needs_a_reason` became
+  `test_reject_needs_no_reason`; the route test passes `tier`.
+
 ## [1.2.0] — 2026-12-27
 
 **Retail Pro's stale Valid from goes to IT; the Customers tab shows both dates.**
