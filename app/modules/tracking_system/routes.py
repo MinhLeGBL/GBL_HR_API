@@ -135,45 +135,47 @@ def delete_out(row_id):
     return _reply(tracking_system_service.delete('out', row_id))
 
 
-# ---- Out, returns to supplier (1.2.0): an RTV line that was really a sale.
-# Whole line only; the store and salesperson are the user's pick. Counted in
-# the reconciled custom report and in commission.
+# ---- Out, convert to sale (1.2.0): a return-to-supplier line, or a transfer
+# line into the hold store (LOA), that was really a sale. Whole line only; the
+# store and salesperson are the user's pick. Counted in the reconciled custom
+# report and in commission.
 
-@tracking_system_bp.route('/out/rtv', methods=['GET'])
+@tracking_system_bp.route('/out/converted', methods=['GET'])
 @token_required
 @unlock_required
-def list_rtv():
-    return _reply(tracking_system_service.list_rtv())
+def list_converted():
+    return _reply(tracking_system_service.list_converted())
 
 
-@tracking_system_bp.route('/out/rtv/search', methods=['GET'])
+@tracking_system_bp.route('/out/converted/search', methods=['GET'])
 @token_required
 @unlock_required
-def search_rtv():
-    """?q= RTV number ('RTV-2055' or '2055'), UPC prefix or ALU substring."""
-    return _reply(tracking_system_service.search_rtv(request.args.get('q')))
+def search_convertible():
+    """?q= 'RTV-2055', 'SLIP-RWR-2494', 'SLIP-2494', a bare number (either
+    kind), a UPC prefix or an ALU substring."""
+    return _reply(tracking_system_service.search_convertible(request.args.get('q')))
 
 
-@tracking_system_bp.route('/out/rtv/options', methods=['GET'])
+@tracking_system_bp.route('/out/converted/options', methods=['GET'])
 @token_required
 @unlock_required
-def rtv_options():
+def convert_options():
     """The stores and active salespeople a converted sale can be credited to."""
-    return _reply(tracking_system_service.rtv_options())
+    return _reply(tracking_system_service.convert_options())
 
 
-@tracking_system_bp.route('/out/rtv', methods=['POST'])
+@tracking_system_bp.route('/out/converted', methods=['POST'])
 @token_required
 @unlock_required
-def import_rtv():
-    """Body: {"lines": [{"line_id", "entered_revenue", "store", "employee_sid",
-    "sale_date"?}]} — all or nothing."""
+def import_converted():
+    """Body: {"lines": [{"source": "rtv"|"slip", "line_id", "entered_revenue",
+    "store", "employee_sid", "sale_date"?}]} — all or nothing."""
     data = request.get_json(silent=True) or {}
-    return _reply(tracking_system_service.import_rtv(g.sid, data.get('lines')))
+    return _reply(tracking_system_service.import_converted(g.sid, data.get('lines')))
 
 
-@tracking_system_bp.route('/out/rtv/<int:row_id>', methods=['DELETE'])
+@tracking_system_bp.route('/out/converted/<int:row_id>', methods=['DELETE'])
 @token_required
 @unlock_required
-def delete_rtv(row_id):
-    return _reply(tracking_system_service.delete('rtv', row_id))
+def delete_converted(row_id):
+    return _reply(tracking_system_service.delete('converted', row_id))

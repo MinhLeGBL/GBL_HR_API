@@ -201,9 +201,9 @@ class TestReconciliationDeltas:
         cur.fetchall.side_effect = [
             [(690838565000149556, Decimal('266851.85'))],
             [(11, 2025, Decimal('-1500')), (11, None, Decimal('300'))],
-            [(900000000000000101, 2055, date(2026, 12, 20), 'RWR', 900000000000000202,
-              'SALES_TWO', 802848595000176800, Decimal('2'), Decimal('38320370.37'),
-              Decimal('30000000'))],
+            [('slip', 900000000000000101, 2494, 'RWR', date(2026, 12, 20), 'RWR',
+              900000000000000202, 'SALES_TWO', 900000000000000303, Decimal('2'),
+              Decimal('38320370.37'), Decimal('30000000'))],
         ]
         # The cursor is closed when its `with` block ends: every read is inside it.
         closed = {'v': False}
@@ -216,11 +216,13 @@ class TestReconciliationDeltas:
             d = svc.reconciliation_deltas()
         assert d == {'out': {690838565000149556: 266851.85},
                      'in': {(11, 2025): -1500.0, (11, None): 300.0},
-                     'rtv': [{'line_id': 900000000000000101, 'rtv_no': 2055,
-                              'sale_date': '2026-12-20', 'store': 'RWR',
-                              'employee_sid': 900000000000000202, 'employee_username': 'SALES_TWO',
-                              'item_sid': 802848595000176800, 'qty': 2.0,
-                              'retail_ex_vat': 38320370.37, 'entered_revenue': 30000000.0}]}
+                     'converted': [{'source': 'slip', 'line_id': 900000000000000101,
+                                    'bill': 'SLIP-RWR-2494',
+                                    'sale_date': '2026-12-20', 'store': 'RWR',
+                                    'employee_sid': 900000000000000202,
+                                    'employee_username': 'SALES_TWO',
+                                    'item_sid': 900000000000000303, 'qty': 2.0,
+                                    'retail_ex_vat': 38320370.37, 'entered_revenue': 30000000.0}]}
         sql = ' '.join(c.args[0] for c in cur.execute.call_args_list)
         assert 'entered_revenue - oracle_revenue' in sql
         assert 'entered_unit_cost - landed_unit_cost' in sql

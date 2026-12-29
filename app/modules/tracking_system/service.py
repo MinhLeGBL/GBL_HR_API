@@ -139,7 +139,7 @@ def _sid(value: Any) -> Optional[int]:
 
 
 # Columns holding Oracle SIDs, sent to the client as strings (see `_sid`).
-_SID_KEYS = ('item_sid', 'line_id', 'bill_id', 'voucher_id', 'employee_sid')
+_SID_KEYS = ('item_sid', 'line_id', 'bill_id', 'doc_id', 'employee_sid')
 
 
 def _year(value: Any) -> Optional[int]:
@@ -158,11 +158,18 @@ def _f(value: Any) -> Optional[float]:
 
 
 _BILL_RE = re.compile(r'^(?:([A-Za-z]{2,6})\s*-?\s*)?(\d{1,9})$')
-_RTV_RE = re.compile(r'^(?:RTV\s*-?\s*)?(\d{1,9})$', re.IGNORECASE)
+_DOC_RE = re.compile(r'^(?:(RTV|SLIP)\s*-?\s*(?:([A-Z]{2,6})\s*-?\s*)?)?(\d{1,9})$', re.IGNORECASE)
 
-# The earliest date a converted RTV sale may carry: custom reports start at
+# The earliest date a converted sale may carry: custom reports start at
 # 2024-01-01 (`MIN_FROM_DATE`), so anything earlier could never be reported.
-RTV_SALE_MIN_DATE = date(2024, 1, 1)
+CONVERTED_SALE_MIN_DATE = date(2024, 1, 1)
+
+# Where sold goods were parked by transfer slip (user, 2026-12-29: "some item
+# are transfered to LOA and kept there even though they are sale"). Only
+# slips INTO this store can be converted to a sale.
+HOLD_STORE = 'LOA'
+
+CONVERT_SOURCES = ('rtv', 'slip')
 
 
 def parse_bill_no(q: str) -> Optional[tuple]:
@@ -178,10 +185,30 @@ def parse_bill_no(q: str) -> Optional[tuple]:
     return store, int(m.group(2))
 
 
-def parse_rtv_no(q: str) -> Optional[int]:
-    """'RTV-2055', 'rtv 2055', 'RTV2055', '2055' → 2055; else None."""
-    m = _RTV_RE.match(q.strip())
-    return int(m.group(1)) if m else None
+def parse_doc_no(q: str) -> Optional[tuple]:
+    """A document number typed in "Convert to sale" → (source, store, number).
+
+    'RTV-2055' → ('rtv', None, 2055); 'SLIP-RWR-2494' → ('slip', 'RWR', 2494);
+    'SLIP-2494' → ('slip', None, 2494); bare '2494' → (None, None, 2494), any
+    kind. A store goes with slips only; else None.
+    """
+    m = _DOC_RE.match(q.strip())
+    if not m:
+        return None
+    source = m.group(1).lower() if m.group(1) else None
+    store = m.group(2).upper() if m.group(2) else None
+    if store and source != 'slip':
+        return None
+    return source, store, int(m.group(3))
+
+
+def doc_label(source: Optional[str], doc_no: Any, doc_store: Optional[str]) -> Optional[str]:
+    """The bill label of a converted line: 'RTV-2029', 'SLIP-RWR-2494'."""
+    if doc_no is None:
+        return None
+    if source == 'slip':
+        return f'SLIP-{doc_store}-{int(doc_no)}' if doc_store else f'SLIP-{int(doc_no)}'
+    return f'RTV-{int(doc_no)}'
 
 
 def _date(value: Any) -> Optional[date]:
@@ -294,19 +321,25 @@ class TrackingSystemService:
                         updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
                     )
                 ''')
-                # 1.2.0: an RTV line that was really a sale. One row per RTV
-                # line (`line_id` = VOU_ITEM.SID), always the whole line. The
-                # store and salesperson are the user's choice, not Oracle's:
-                # the sale is credited there in the reconciled custom report
-                # and in commission. Item and price columns are a snapshot of
-                # Oracle at import, for the list; reports re-read the item.
+                # 1.2.0: a line that left the books without a sale but was
+                # really sold: a return-to-supplier line (`source` 'rtv',
+                # `line_id` = VOU_ITEM.SID) or a transfer-slip line into the
+                # hold store ('slip', SLIP_ITEM.SID). Always the whole line.
+                # The store and salesperson are the user's choice, not
+                # Oracle's: the sale is credited there in the reconciled
+                # custom report and in commission. Document, item and price
+                # columns are a snapshot of Oracle at import, for the list;
+                # reports re-read the item.
                 cur.execute('''
-                    CREATE TABLE IF NOT EXISTS tracking_rtv_sales (
+                    CREATE TABLE IF NOT EXISTS tracking_converted_sales (
                         id                BIGSERIAL PRIMARY KEY,
-                        line_id           BIGINT NOT NULL UNIQUE,
-                        voucher_id        BIGINT,
-                        rtv_no            BIGINT,
-                        rtv_date          DATE,
+                        source            VARCHAR(10) NOT NULL CHECK (source IN ('rtv', 'slip')),
+                        line_id           BIGINT NOT NULL,
+                        doc_id            BIGINT,
+                        doc_no            BIGINT,
+                        doc_date          DATE,
+                        doc_store         VARCHAR(20),
+                        doc_to_store      VARCHAR(20),
                         sale_date         DATE NOT NULL,
                         store             VARCHAR(20) NOT NULL,
                         employee_sid      BIGINT NOT NULL,
@@ -326,12 +359,13 @@ class TrackingSystemService:
                         created_by        BIGINT REFERENCES users(sid) ON DELETE SET NULL,
                         created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
                         updated_by        BIGINT REFERENCES users(sid) ON DELETE SET NULL,
-                        updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                        updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        UNIQUE (source, line_id)
                     )
                 ''')
                 cur.execute('''
-                    CREATE INDEX IF NOT EXISTS ix_tracking_rtv_sales_sale_date
-                    ON tracking_rtv_sales (sale_date)
+                    CREATE INDEX IF NOT EXISTS ix_tracking_converted_sales_sale_date
+                    ON tracking_converted_sales (sale_date)
                 ''')
             conn.commit()
             return {'success': True}
@@ -481,10 +515,10 @@ class TrackingSystemService:
 
             {'out': {line_id: entered_revenue - oracle_revenue},
              'in':  {(item_sid, year or None): entered_unit_cost - landed_unit_cost},
-             'rtv': [converted RTV sale, see `rtv_sales`]}
+             'converted': [converted sale, see `converted_sales`]}
 
         `out` is per bill line, exactly the tracking revenue the Out tab
-        shows (a return line is negative here, as on that tab). `rtv` are
+        shows (a return line is negative here, as on that tab). `converted` are
         sales Oracle does not have at all: the caller ADDS them. `in` is per
         UNIT: the caller multiplies by the units it counts. None when the
         database cannot answer, so a caller can refuse rather than show
@@ -502,33 +536,34 @@ class TrackingSystemService:
                             'FROM tracking_in_items')
                 in_ = {(int(sid), int(yr) if yr is not None else None): float(d)
                        for sid, yr, d in cur.fetchall()}
-                rtv = self._rtv_sales(cur)
-            return {'out': out, 'in': in_, 'rtv': rtv}
+                converted = self._converted_sales(cur)
+            return {'out': out, 'in': in_, 'converted': converted}
         except Exception:
             logger.exception('tracking_system reconciliation_deltas failed')
             return None
         finally:
             conn.close()
 
-    _RTV_SALE_COLS = ('line_id', 'rtv_no', 'sale_date', 'store', 'employee_sid',
-                      'employee_username', 'item_sid', 'qty', 'retail_ex_vat',
-                      'entered_revenue')
+    _CONVERTED_SALE_COLS = ('source', 'line_id', 'doc_no', 'doc_store', 'sale_date', 'store',
+                            'employee_sid', 'employee_username', 'item_sid', 'qty',
+                            'retail_ex_vat', 'entered_revenue')
 
     @classmethod
-    def _rtv_sales(cls, cur, date_from: Optional[date] = None,
-                   date_to: Optional[date] = None) -> List[Dict[str, Any]]:
-        sql = f'SELECT {", ".join(cls._RTV_SALE_COLS)} FROM tracking_rtv_sales'
+    def _converted_sales(cls, cur, date_from: Optional[date] = None,
+                         date_to: Optional[date] = None) -> List[Dict[str, Any]]:
+        sql = f'SELECT {", ".join(cls._CONVERTED_SALE_COLS)} FROM tracking_converted_sales'
         binds: List[Any] = []
         if date_from is not None and date_to is not None:
             sql += ' WHERE sale_date BETWEEN %s AND %s'
             binds = [date_from, date_to]
-        cur.execute(sql + ' ORDER BY sale_date, rtv_no, id', binds)
+        cur.execute(sql + ' ORDER BY sale_date, source, doc_no, id', binds)
         out = []
         for r in cur.fetchall():
-            row = dict(zip(cls._RTV_SALE_COLS, r))
+            row = dict(zip(cls._CONVERTED_SALE_COLS, r))
             out.append({
+                'source': row['source'],
                 'line_id': int(row['line_id']),
-                'rtv_no': int(row['rtv_no']) if row['rtv_no'] is not None else None,
+                'bill': doc_label(row['source'], row['doc_no'], row['doc_store']),
                 'sale_date': row['sale_date'].isoformat(),
                 'store': row['store'],
                 'employee_sid': int(row['employee_sid']),
@@ -540,13 +575,14 @@ class TrackingSystemService:
             })
         return out
 
-    def rtv_sales(self, date_from: date, date_to: date) -> Optional[List[Dict[str, Any]]]:
-        """Converted RTV sales dated `date_from`..`date_to` (inclusive), for
+    def converted_sales(self, date_from: date, date_to: date) -> Optional[List[Dict[str, Any]]]:
+        """Converted sales dated `date_from`..`date_to` (inclusive), for
         commission. Not gated: commission counts them for everyone, by the
         user's rule ("dont separate commission source"). Each row:
 
-            {line_id, rtv_no, sale_date 'YYYY-MM-DD', store, employee_sid,
-             employee_username, item_sid, qty, retail_ex_vat, entered_revenue}
+            {source, line_id, bill 'RTV-2029' | 'SLIP-RWR-2494',
+             sale_date 'YYYY-MM-DD', store, employee_sid, employee_username,
+             item_sid, qty, retail_ex_vat, entered_revenue}
 
         `entered_revenue` is the revenue actually received, with no VAT
         (unofficial, the Out tab's rule). None when the database cannot answer.
@@ -556,14 +592,12 @@ class TrackingSystemService:
             return None
         try:
             with conn.cursor() as cur:
-                return self._rtv_sales(cur, date_from, date_to)
+                return self._converted_sales(cur, date_from, date_to)
         except Exception:
-            logger.exception('tracking_system rtv_sales failed')
+            logger.exception('tracking_system converted_sales failed')
             return None
         finally:
             conn.close()
-
-    # ================================================================ Oracle
 
     @staticmethod
     def _clean_query(q: Optional[str]) -> Optional[str]:
@@ -683,29 +717,41 @@ class TrackingSystemService:
         finally:
             conn.close()
 
-    # ------------------------------------------------- returns to supplier
+    # ------------------------------------------- lines convertible to a sale
 
-    def _rtv_candidate(self, row: Dict[str, Any]) -> Dict[str, Any]:
+    def _convert_candidate(self, row: Dict[str, Any]) -> Dict[str, Any]:
         out = self._item_out(row)
+        source = row.get('source')
+        doc_no = int(row['doc_no']) if row.get('doc_no') is not None else None
         out.update({
+            'source': source,
             'line_id': str(row['line_id']),
-            'voucher_id': str(row['voucher_id']) if row.get('voucher_id') is not None else None,
-            'rtv_no': int(row['rtv_no']) if row.get('rtv_no') is not None else None,
-            'rtv_date': row.get('rtv_date'),
-            'rtv_store': row.get('rtv_store'),
-            'rtv_note': row.get('rtv_note'),
+            'doc_id': str(row['doc_id']) if row.get('doc_id') is not None else None,
+            'doc_no': doc_no,
+            'doc_date': row.get('doc_date'),
+            'doc_store': row.get('doc_store'),
+            'doc_to_store': row.get('doc_to_store'),
+            'doc_note': row.get('doc_note'),
+            'bill': doc_label(source, doc_no, row.get('doc_store')),
             'qty': _f(row.get('qty')) or 0.0,
             'retail_price': round(_f(row.get('retail_price')) or 0.0, 2),
             'retail_ex_vat': round(_f(row.get('retail_ex_vat')) or 0.0, 2),
-            'slipped_from': row.get('slipped_from'),
+            'from_store': row.get('from_store'),
+            'left_on': row.get('left_on'),
+            'left_to': row.get('left_to'),
         })
         return out
 
-    def search_rtv(self, q: Optional[str]) -> Dict[str, Any]:
-        """Convert RTV to sale: RTV lines matching `q` as an RTV number
-        ('RTV-2055', 'RTV 2055' or bare '2055'), a UPC prefix or an ALU
-        substring. Digits can be an RTV number or the start of a UPC, so both
-        are searched; the RTV's own lines come first, then newest first."""
+    def search_convertible(self, q: Optional[str]) -> Dict[str, Any]:
+        """Convert to sale: return-to-supplier lines and transfer-slip lines
+        into the hold store matching `q`.
+
+        `q` is a document number — 'RTV-2055', 'SLIP-RWR-2494', 'SLIP-2494',
+        or a bare '2494' for either kind — or a UPC prefix / ALU substring.
+        Bare digits can also start a UPC, so both are searched; a typed
+        'RTV…' / 'SLIP…' searches that kind's numbers only. The document's own
+        lines come first, then newest first.
+        """
         q = self._clean_query(q)
         if q is None:
             return {'success': False, 'code': 'INVALID_INPUT',
@@ -715,43 +761,62 @@ class TrackingSystemService:
             return {'success': False, 'code': 'SERVER_ERROR', 'error': 'Oracle unavailable'}
         try:
             cur = conn.cursor()
-            found: Dict[str, Dict[str, Any]] = {}
+            found: Dict[tuple, Dict[str, Any]] = {}
             truncated = False
-            rtv_no = parse_rtv_no(q)
-            if rtv_no is not None:
-                cur.execute(TrackingQueries.RTV_LINES_FOR_NO, {'rtv_no': rtv_no, 'lim': LINE_SEARCH_LIMIT})
+
+            def take(sql, binds, replace=True):
+                nonlocal truncated
+                cur.execute(sql, {**binds, 'lim': LINE_SEARCH_LIMIT})
                 rows = _rows(cur)
-                truncated = len(rows) >= LINE_SEARCH_LIMIT
+                truncated = truncated or len(rows) >= LINE_SEARCH_LIMIT
                 for r in rows:
-                    c = self._rtv_candidate(r)
-                    found[c['line_id']] = c
-            # 'RTV…' is never a UPC or an ALU fragment worth searching.
-            if not q.upper().startswith('RTV'):
+                    c = self._convert_candidate(r)
+                    key = (c['source'], c['line_id'])
+                    if replace:
+                        found[key] = c
+                    else:
+                        found.setdefault(key, c)
+
+            doc = parse_doc_no(q)
+            if doc is not None:
+                source, store, no = doc
+                if source in (None, 'rtv'):
+                    take(TrackingQueries.RTV_LINES_FOR_NO, {'doc_no': no})
+                if source in (None, 'slip'):
+                    take(TrackingQueries.SLIP_LINES_FOR_NO,
+                         {'doc_no': no, 'doc_store': store, 'hold_store': HOLD_STORE})
+            # A typed document kind is never a UPC or an ALU fragment worth searching.
+            if doc is None or doc[0] is None:
                 cur.execute(TrackingQueries.ITEM_SIDS_MATCHING,
                             {**_search_binds(q), 'lim': ITEM_SEARCH_LIMIT})
                 sids = [int(r[0]) for r in cur.fetchall()]
                 if sids:
                     binds: Dict[str, Any] = {f's{i}': v for i, v in enumerate(sids)}
-                    binds['lim'] = LINE_SEARCH_LIMIT
                     placeholders = ', '.join(f':s{i}' for i in range(len(sids)))
-                    cur.execute(TrackingQueries.RTV_LINES_FOR_ITEMS.format(item_sids=placeholders), binds)
-                    rows = _rows(cur)
-                    truncated = truncated or len(rows) >= LINE_SEARCH_LIMIT
-                    for r in rows:
-                        c = self._rtv_candidate(r)
-                        found.setdefault(c['line_id'], c)
-            lines = sorted(found.values(), key=lambda c: c['rtv_date'] or '', reverse=True)
-            lines.sort(key=lambda c: c['rtv_no'] != rtv_no)
+                    take(TrackingQueries.RTV_LINES_FOR_ITEMS.format(item_sids=placeholders),
+                         binds, replace=False)
+                    take(TrackingQueries.SLIP_LINES_FOR_ITEMS.format(item_sids=placeholders),
+                         {**binds, 'hold_store': HOLD_STORE}, replace=False)
+
+            def doc_match(c):
+                return (doc is not None and c['doc_no'] == doc[2]
+                        and doc[0] in (None, c['source'])
+                        and (doc[1] is None or c['doc_store'] == doc[1]))
+
+            # Two stable sorts: newest first, then the typed document's lines first.
+            lines = sorted(found.values(), key=lambda c: c['doc_date'] or '', reverse=True)
+            lines.sort(key=lambda c: not doc_match(c))
             if len(lines) > LINE_SEARCH_LIMIT:
                 lines, truncated = lines[:LINE_SEARCH_LIMIT], True
-            return {'success': True, 'lines': lines, 'truncated': truncated}
+            return {'success': True, 'lines': lines, 'truncated': truncated,
+                    'hold_store': HOLD_STORE}
         except Exception:
-            logger.exception('tracking_system search_rtv failed')
+            logger.exception('tracking_system search_convertible failed')
             return {'success': False, 'code': 'SERVER_ERROR', 'error': 'Search failed'}
         finally:
             conn.close()
 
-    def rtv_options(self) -> Dict[str, Any]:
+    def convert_options(self) -> Dict[str, Any]:
         """The stores and salespeople a converted sale can be credited to."""
         conn = get_oracle_connection()
         if conn is None:
@@ -765,7 +830,7 @@ class TrackingSystemService:
                           'name': r['name'], 'base_store': r['base_store']} for r in _rows(cur)]
             return {'success': True, 'stores': stores, 'employees': employees}
         except Exception:
-            logger.exception('tracking_system rtv_options failed')
+            logger.exception('tracking_system convert_options failed')
             return {'success': False, 'code': 'SERVER_ERROR', 'error': 'Load failed'}
         finally:
             conn.close()
@@ -861,14 +926,21 @@ class TrackingSystemService:
         return self._list('tracking_out_lines', self._OUT_COLS,
                           'bill_date DESC, bill_no DESC, id DESC', self._out_row)
 
-    _RTV_COLS = ('id', 'line_id', 'voucher_id', 'rtv_no', 'rtv_date', 'sale_date', 'store',
-                 'employee_sid', 'employee_username', 'employee_name', 'item_sid', 'upc',
-                 'alu', 'description', 'brand', 'department', 'season', 'qty',
-                 'retail_price', 'retail_ex_vat', 'entered_revenue', 'updated_at')
+    _CONVERTED_COLS = ('id', 'source', 'line_id', 'doc_id', 'doc_no', 'doc_date', 'doc_store',
+                       'doc_to_store', 'sale_date', 'store', 'employee_sid', 'employee_username',
+                       'employee_name', 'item_sid', 'upc', 'alu', 'description', 'brand',
+                       'department', 'season', 'qty', 'retail_price', 'retail_ex_vat',
+                       'entered_revenue', 'updated_at')
 
-    def list_rtv(self) -> Dict[str, Any]:
-        return self._list('tracking_rtv_sales', self._RTV_COLS,
-                          'sale_date DESC, rtv_no DESC, id DESC', self._serialise)
+    def list_converted(self) -> Dict[str, Any]:
+        return self._list('tracking_converted_sales', self._CONVERTED_COLS,
+                          'sale_date DESC, doc_no DESC, id DESC', self._converted_row)
+
+    def _converted_row(self, row: Dict[str, Any]) -> Dict[str, Any]:
+        r = self._serialise(row)
+        r['doc_no'] = int(row['doc_no']) if row.get('doc_no') is not None else None
+        r['bill'] = doc_label(r['source'], r['doc_no'], r['doc_store'])
+        return r
 
     def _in_row(self, row: Dict[str, Any]) -> Dict[str, Any]:
         r = self._serialise(row)
@@ -1000,21 +1072,26 @@ class TrackingSystemService:
                              'upc', 'alu', 'description', 'brand', 'department', 'season',
                              'qty', 'oracle_revenue', 'entered_revenue'))
 
-    def import_rtv(self, user_sid: int, lines: Any, today: Optional[date] = None) -> Dict[str, Any]:
-        """Body rows: {line_id, entered_revenue, store, employee_sid, sale_date}.
+    _LINE_BY_ID = {'rtv': TrackingQueries.RTV_LINE_BY_ID, 'slip': TrackingQueries.SLIP_LINE_BY_ID}
 
-        Always the WHOLE RTV line (the user's rule). The RTV line, the store
-        and the salesperson are all checked against Oracle here; nothing about
-        them is taken from the client but the choice. `sale_date` defaults to
-        the RTV's date when absent; it may not be in the future or before
-        `RTV_SALE_MIN_DATE`. Revenue is what was actually received, no VAT.
+    def import_converted(self, user_sid: int, lines: Any,
+                         today: Optional[date] = None) -> Dict[str, Any]:
+        """Body rows: {source 'rtv'|'slip', line_id, entered_revenue, store,
+        employee_sid, sale_date}.
+
+        Always the WHOLE line (the user's rule). The line, the store and the
+        salesperson are all checked against Oracle here; nothing about them is
+        taken from the client but the choice. A slip line must go INTO the
+        hold store. `sale_date` defaults to the document's date when absent;
+        it may not be in the future or before `CONVERTED_SALE_MIN_DATE`.
+        Revenue is what was actually received, no VAT.
         """
         today = today or date.today()
         if not isinstance(lines, list) or not lines or len(lines) > MAX_IMPORT_ROWS:
             return {'success': False, 'code': 'INVALID_INPUT',
                     'error': f'Send 1-{MAX_IMPORT_ROWS} lines'}
         errors, ready = [], []
-        seen: Dict[int, int] = {}
+        seen: Dict[tuple, int] = {}
         ora = get_oracle_connection()
         if ora is None:
             return {'success': False, 'code': 'SERVER_ERROR', 'error': 'Oracle unavailable'}
@@ -1026,6 +1103,7 @@ class TrackingSystemService:
             employees = {int(r['employee_sid']): r for r in _rows(cur)}
             for i, ln in enumerate(lines):
                 ln = ln if isinstance(ln, dict) else {}
+                source = ln.get('source')
                 lid, rev = _sid(ln.get('line_id')), _number(ln.get('entered_revenue'))
                 store = ln.get('store').strip().upper() if isinstance(ln.get('store'), str) else None
                 emp = _sid(ln.get('employee_sid'))
@@ -1035,6 +1113,8 @@ class TrackingSystemService:
                 def bad(msg):
                     errors.append({'index': i, 'line_id': str(lid) if lid else None, 'error': msg})
 
+                if source not in CONVERT_SOURCES:
+                    bad("source must be 'rtv' or 'slip'"); continue
                 if lid is None:
                     bad('line_id must be a SID string'); continue
                 if rev is None or rev < 0:
@@ -1045,23 +1125,27 @@ class TrackingSystemService:
                     bad('Pick an active salesperson'); continue
                 if raw_date not in (None, '') and sale_date is None:
                     bad('sale_date must be yyyy-mm-dd'); continue
-                if lid in seen:
-                    bad(f'Same RTV line as row {seen[lid] + 1}'); continue
-                seen[lid] = i
-                row = self._oracle_one(TrackingQueries.RTV_LINE_BY_ID, {'line_id': lid}, cur)
+                if (source, lid) in seen:
+                    bad(f'Same line as row {seen[(source, lid)] + 1}'); continue
+                seen[(source, lid)] = i
+                binds: Dict[str, Any] = {'line_id': lid}
+                if source == 'slip':
+                    binds['hold_store'] = HOLD_STORE
+                row = self._oracle_one(self._LINE_BY_ID[source], binds, cur)
                 if row is None:
-                    bad('RTV line not found in Oracle'); continue
-                cand = self._rtv_candidate(row)
-                sale_date = sale_date or _date(cand['rtv_date'])
-                if sale_date is None or sale_date > today or sale_date < RTV_SALE_MIN_DATE:
-                    bad(f'sale_date must be between {RTV_SALE_MIN_DATE.isoformat()} and today'); continue
+                    bad('Return-to-supplier line not found in Oracle' if source == 'rtv'
+                        else f'Transfer line into {HOLD_STORE} not found in Oracle'); continue
+                cand = self._convert_candidate(row)
+                sale_date = sale_date or _date(cand['doc_date'])
+                if sale_date is None or sale_date > today or sale_date < CONVERTED_SALE_MIN_DATE:
+                    bad(f'sale_date must be between {CONVERTED_SALE_MIN_DATE.isoformat()} and today')
+                    continue
                 e = employees[emp]
-                ready.append({**cand, 'rtv_date': cand['rtv_date'], 'sale_date': sale_date,
-                              'store': store, 'employee_sid': emp,
+                ready.append({**cand, 'sale_date': sale_date, 'store': store, 'employee_sid': emp,
                               'employee_username': e['username'], 'employee_name': e['name'],
                               'entered_revenue': rev})
         except Exception:
-            logger.exception('tracking_system import_rtv Oracle read failed')
+            logger.exception('tracking_system import_converted Oracle read failed')
             return {'success': False, 'code': 'SERVER_ERROR', 'error': 'Import failed'}
         finally:
             ora.close()
@@ -1069,11 +1153,13 @@ class TrackingSystemService:
         if errors:
             return {'success': False, 'code': 'INVALID_INPUT', 'error': 'Some rows were rejected',
                     'errors': errors}
-        return self._upsert('tracking_rtv_sales', 'line_id', ('line_id',), ready, user_sid,
-                            ('line_id', 'voucher_id', 'rtv_no', 'rtv_date', 'sale_date', 'store',
-                             'employee_sid', 'employee_username', 'employee_name', 'item_sid',
-                             'upc', 'alu', 'description', 'brand', 'department', 'season',
-                             'qty', 'retail_price', 'retail_ex_vat', 'entered_revenue'))
+        return self._upsert('tracking_converted_sales', 'source, line_id', ('source', 'line_id'),
+                            ready, user_sid,
+                            ('source', 'line_id', 'doc_id', 'doc_no', 'doc_date', 'doc_store',
+                             'doc_to_store', 'sale_date', 'store', 'employee_sid',
+                             'employee_username', 'employee_name', 'item_sid', 'upc', 'alu',
+                             'description', 'brand', 'department', 'season', 'qty',
+                             'retail_price', 'retail_ex_vat', 'entered_revenue'))
 
     @staticmethod
     def _upsert(table: str, conflict: str, key_cols: tuple, rows: List[Dict[str, Any]],
@@ -1108,7 +1194,7 @@ class TrackingSystemService:
 
     def delete(self, kind: str, row_id: int) -> Dict[str, Any]:
         table = {'in': 'tracking_in_items', 'out': 'tracking_out_lines',
-                 'rtv': 'tracking_rtv_sales'}.get(kind)
+                 'converted': 'tracking_converted_sales'}.get(kind)
         if table is None:
             return {'success': False, 'code': 'INVALID_INPUT', 'error': 'Unknown list'}
         conn = get_postgres_connection()

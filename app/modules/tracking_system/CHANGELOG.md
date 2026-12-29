@@ -1,31 +1,42 @@
 # Tracking System — Changelog
 
-## 1.2.0 — 2026-12-28
+## 1.2.0 — 2026-12-29
 
-### Added — Convert RTV to sale (the Out tab)
+### Added — Convert to sale (the Out tab): returns to supplier and LOA transfers
 
-The user: "sometime i allow item to be transfered to HQ then return to the
-supplier but that actually a sale". A return to supplier (RTV) line can now be
-recorded as a sale, in the restricted area only.
+Two ways goods left the books without a sale but were really sold. The user:
+"sometime i allow item to be transfered to HQ then return to the supplier but
+that actually a sale", and "some item are transfered to LOA and kept there even
+though they are sale". Either line can now be recorded as a sale, in the
+restricted area only.
 
-- RTV = posted `VOUCHER` with `vou_type = 1` and no slip flag (all at HQ,
+- **RTV** = posted `VOUCHER` with `vou_type = 1` and no slip flag (all at HQ,
   numbered by HQ's `VOU_NO`). `vou_type = 1` with a slip flag is a reversed
-  transfer slip and is excluded.
-- `GET /out/rtv/search?q=` — an RTV number (`RTV-2055`, `RTV 2055` or `2055`),
-  a UPC prefix or an ALU substring. Each line carries `retail_ex_vat` and a
-  `slipped_from` hint (the last store that slipped the item to the RTV's store).
-- `GET /out/rtv/options` — active stores and active salespeople (Oracle
+  transfer slip and is excluded. Label `RTV-2029`.
+- **Transfer slip** = posted `SLIP` into the hold store (`HOLD_STORE = 'LOA'`),
+  not reversed (`reversed_flag` 1 / 2 are the reversed slip and its reversal).
+  `slip_no` runs per SENDING store, so the label is `SLIP-RWR-2494`. Each line
+  carries `left_on` / `left_to`: the first later slip that took the item out of
+  LOA again (426 of 1,213 LOA lines on 2026-12-29), shown as a warning since a
+  sale there would count twice.
+- `GET /out/converted/search?q=` — `RTV-2055`, `SLIP-RWR-2494`, `SLIP-2494`, a
+  bare number (either kind), a UPC prefix or an ALU substring. Each line carries
+  `source`, `doc_*`, `bill`, `retail_ex_vat` and a `from_store` hint.
+- `GET /out/converted/options` — active stores and active salespeople (Oracle
   `EMPLOYEE` with a `USER_NAME`, as commission matches them).
-- `POST /out/rtv` — `{"lines": [{line_id, entered_revenue, store, employee_sid,
-  sale_date?}]}`, all or nothing. Whole line only. Store and salesperson are
-  the user's pick, checked against Oracle; `sale_date` defaults to the RTV date,
-  not in the future, not before 2024-01-01. Revenue is what was received, no VAT.
-- `GET /out/rtv`, `DELETE /out/rtv/<id>`. All behind the unlock.
-- New table **`tracking_rtv_sales`** (one row per RTV line). **Needs
-  `TrackingSystemService().init_database()` after deploy.**
-- `reconciliation_deltas()` adds `'rtv'`: the converted sales, for custom
-  reports to ADD. New `rtv_sales(date_from, date_to)` for commission (not gated:
-  the user wants them counted in commission with no separate source).
+- `POST /out/converted` — `{"lines": [{source, line_id, entered_revenue, store,
+  employee_sid, sale_date?}]}`, all or nothing. Whole line only. Store and
+  salesperson are the user's pick, checked against Oracle; `sale_date` defaults
+  to the document date, not in the future, not before 2024-01-01. Revenue is
+  what was received, no VAT.
+- `GET /out/converted`, `DELETE /out/converted/<id>`. All behind the unlock.
+- New table **`tracking_converted_sales`** (one row per source + line,
+  `UNIQUE (source, line_id)`). **Needs `TrackingSystemService().init_database()`
+  after deploy.**
+- `reconciliation_deltas()` adds `'converted'`: the converted sales, for custom
+  reports to ADD. New `converted_sales(date_from, date_to)` for commission (not
+  gated: the user wants them counted in commission with no separate source).
+  Both rows carry the `bill` label, so readers never rebuild it.
 
 ## 1.1.0 — 2026-11-26
 

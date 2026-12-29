@@ -156,10 +156,10 @@ class CommissionRepository:
                 if row.get(field) is not None:
                     row[field] = str(row[field])
 
-        # Converted RTV sales (tracking 1.2.0): counted like any other sale
+        # Converted sales (tracking 1.2.0): counted like any other sale
         # for the salesperson the user picked, with no separate source (the
         # user: "just show the total number and the coresponding commission").
-        results.extend(self.get_rtv_sale_rows(
+        results.extend(self.get_converted_sale_rows(
             date(year, month, 1), date(year, month, last_day)))
 
         df = pd.DataFrame(results)
@@ -185,11 +185,12 @@ class CommissionRepository:
 
         return df
 
-    def get_rtv_sale_rows(self, date_from: date, date_to: date) -> List[Dict[str, Any]]:
-        """Converted RTV sales in the period, as ALL_SALES_DATA rows (upper-case
+    def get_converted_sale_rows(self, date_from: date, date_to: date) -> List[Dict[str, Any]]:
+        """Converted sales in the period, as ALL_SALES_DATA rows (upper-case
         keys, SIDs as strings, the same as the Oracle rows before the DataFrame).
 
-        A return to supplier the user marked as really sold, in the tracking
+        A return-to-supplier or hold-store transfer line the user marked as
+        really sold, in the tracking
         system's restricted Out tab. Credited to the store and salesperson the
         user picked, on the sale date they set. Revenue is what was actually
         received and has no VAT, so it is `revenue_before_vat`; with-VAT is
@@ -203,21 +204,21 @@ class CommissionRepository:
         """
         try:
             from app.modules.tracking_system.service import TrackingSystemService
-            sales = TrackingSystemService().rtv_sales(date_from, date_to)
+            sales = TrackingSystemService().converted_sales(date_from, date_to)
         except Exception:
-            logger.exception('commission: converted RTV sales unavailable')
+            logger.exception('commission: converted sales unavailable')
             return []
         if not sales:
             if sales is None:
-                logger.error('commission: converted RTV sales unavailable')
+                logger.error('commission: converted sales unavailable')
             return []
         try:
-            items = self._by_sid(self.queries.RTV_SALE_ITEMS, 'item_sids',
+            items = self._by_sid(self.queries.CONVERTED_SALE_ITEMS, 'item_sids',
                                  {s['item_sid'] for s in sales})
-            emps = self._by_sid(self.queries.RTV_SALE_EMPLOYEES, 'employee_sids',
+            emps = self._by_sid(self.queries.CONVERTED_SALE_EMPLOYEES, 'employee_sids',
                                 {s['employee_sid'] for s in sales})
         except Exception:
-            logger.exception('commission: Oracle read for converted RTV sales failed')
+            logger.exception('commission: Oracle read for converted sales failed')
             return []
 
         rows = []
@@ -229,9 +230,9 @@ class CommissionRepository:
             retail = s['retail_ex_vat']
             discount = 0.0 if retail <= 0 else min(1.0, max(0.0, 1 - revenue / retail))
             rows.append({
-                'SALE_ID': f"RTV:{s['line_id']}",
+                'SALE_ID': f"{s['source'].upper()}:{s['line_id']}",
                 'UPC': item.get('UPC'),
-                'BILL_NUMBER': f"RTV-{s['rtv_no']}",
+                'BILL_NUMBER': s['bill'],
                 'BILL_SID': None,
                 'DOC_STORE_CODE': s['store'],
                 'SALE_DATE': pd.Timestamp(s['sale_date']),

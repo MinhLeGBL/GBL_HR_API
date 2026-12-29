@@ -274,9 +274,9 @@ class EngineQueries:
     """
 
     # -----------------------------------------------------------------
-    # Products of converted RTV sales (reconciliation only)
+    # Products of converted sales (reconciliation only)
     # -----------------------------------------------------------------
-    # The tracking system's "Convert RTV to sale" (tracking 1.2.0) records
+    # The tracking system's "Convert to sale" (tracking 1.2.0) records
     # sales Oracle does not have. The reconciled report adds them as sale
     # lines, and reads each one's product here with the SAME columns as
     # SALE_LINES, so a converted sale groups beside an Oracle one. `{sids}`

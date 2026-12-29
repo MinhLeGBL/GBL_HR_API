@@ -3,22 +3,25 @@
 All notable changes to this module. Versioning per
 [CLAUDE.md → Branch & Version Conventions](../../../CLAUDE.md).
 
-## [0.10.0] — 2026-12-28
+## [0.10.0] — 2026-12-29
 
-### Added — converted RTV sales in the reconciliation
+### Added — converted sales in the reconciliation
 
-tracking_system 1.2.0 records returns to supplier that were really sales.
-In a reconciled query only (same allowlist as 0.9.0):
+tracking_system 1.2.0 records returns to supplier and transfers into LOA that
+were really sales (`reconcile['converted']`). In a reconciled query only (same
+allowlist as 0.9.0):
 
 - **Sales** adds each converted sale in the period as a sale line: net sales =
-  the revenue received, on the user's store and date, bill `RTV-<no>`, no
-  customer (walk-in), FP when the revenue is at least 70% of the line's retail
-  value ex VAT (the `_IS_FP` rule). Its product is read with `_PRODUCT_COLS`
+  the revenue received, on the user's store and date, bill as the tracking
+  system labels it (`RTV-2029`, `SLIP-RWR-2494`), no customer (walk-in), FP
+  when the revenue is at least 70% of the line's retail value ex VAT (the
+  `_IS_FP` rule). Its product is read with `_PRODUCT_COLS`
   (`EngineQueries.PRODUCTS_BY_SID`) so it groups beside Oracle lines. All
   filters apply to it (the SQL pushdown never saw it).
 - **Sell-through** counts its units as sold. Received is unchanged: receipts
-  are `vou_type = 0`, so the RTV never took the unit off the received side
-  (the user: "not considered returned but still received and sold").
+  are `vou_type = 0`, so neither the RTV nor the transfer took the unit off the
+  received side (the user: "not considered returned but still received and
+  sold").
 - Imports: no change. An ordinary report: no change.
 
 ## [0.9.0] — 2026-11-26

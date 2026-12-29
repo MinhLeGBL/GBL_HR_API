@@ -1,4 +1,4 @@
-"""Converted RTV sales in the reconciled report (tracking 1.2.0, user 2026-12-28).
+"""Converted sales in the reconciled report (tracking 1.2.0, user 2026-12-28).
 
 A return to supplier that was really a sale is recorded in the restricted
 area. In reconciliation mode only, the Sales subject ADDS it as a sale line on
@@ -21,7 +21,7 @@ PRODUCT = {'item_sid': ITEM, 'alu': 'TED-PF27-WJEW-EAR', 'brand': 'TED MUEHLING'
 
 
 def conv(**over):
-    return {'line_id': 1, 'rtv_no': 2029, 'sale_date': '2026-12-10', 'store': 'RHN',
+    return {'source': 'rtv', 'line_id': 1, 'bill': 'RTV-2029', 'sale_date': '2026-12-10', 'store': 'RHN',
             'employee_sid': 9, 'employee_username': 'SALES_TWO', 'item_sid': ITEM, 'qty': 1.0,
             'retail_ex_vat': 365_740_740.74, 'entered_revenue': 300_000_000.0, **over}
 
@@ -56,7 +56,7 @@ def facts(q, sale_rows=(), receipts=(), sold=()):
 
 
 def rec(rtv):
-    return {'out': {}, 'in': {}, 'rtv': rtv}
+    return {'out': {}, 'in': {}, 'converted': rtv}
 
 
 class TestSales:
@@ -68,6 +68,10 @@ class TestSales:
         assert f['bill'] == 'RTV-2029' and f['billId'] == 'RTV-2029'
         assert f['brand'] == 'TED MUEHLING' and f['category'] == 'EARRING'
         assert f['customerType'] == 'walkIn' and f['line_id'] is None
+
+    def test_a_converted_slip_is_labelled_by_its_slip(self):
+        (f,), _ = facts(query(reconcile=rec([conv(source='slip', bill='SLIP-RWR-2494')])))
+        assert f['bill'] == 'SLIP-RWR-2494' and f['netSales'] == 300_000_000.0
 
     def test_fp_at_70_percent_of_retail_ex_vat_else_md(self):
         retail = 100_000_000.0

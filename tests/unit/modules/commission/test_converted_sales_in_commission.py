@@ -1,10 +1,11 @@
-"""Converted RTV sales count in commission (tracking 1.2.0, user 2026-12-28).
+"""Converted sales count in commission (tracking 1.2.0, user 2026-12-28).
 
 "Count into the commission, the commision doesnt have drill down detail eqch
 transaction of each employee so its fine just to show the total number and the
 coresponding commission (dont separate commission source)".
 
-A return to supplier marked as really sold in the restricted area becomes one
+A return to supplier (or hold-store transfer) marked as really sold in the
+restricted area becomes one
 more row of `get_all_sales_data`, for the salesperson and store the user
 picked, so every commission view counts it like an Oracle sale.
 """
@@ -18,12 +19,12 @@ from app.modules.commission.repository import CommissionRepository
 from app.modules.commission.service import CommissionService
 from app.modules.tracking_system.service import TrackingSystemService
 
-pytestmark = pytest.mark.rtv_sales
+pytestmark = pytest.mark.converted_sales
 
 ITEM = 900000000000000303
 EMP = 900000000000000202
 
-CONVERTED = {'line_id': 900000000000000101, 'rtv_no': 2029, 'sale_date': '2026-12-10',
+CONVERTED = {'source': 'rtv', 'line_id': 900000000000000101, 'bill': 'RTV-2029', 'sale_date': '2026-12-10',
              'store': 'RHN', 'employee_sid': EMP, 'employee_username': 'SALES_TWO',
              'item_sid': ITEM, 'qty': 1.0, 'retail_ex_vat': 10_000_000.0,
              'entered_revenue': 8_000_000.0}
@@ -48,8 +49,8 @@ def _repo(sales=(CONVERTED,), oracle_sales=()):
 class TestRows:
 
     def test_shaped_like_an_oracle_sale_for_the_picked_salesperson(self):
-        with patch.object(TrackingSystemService, 'rtv_sales', return_value=[CONVERTED]) as feed:
-            (row,) = _repo().get_rtv_sale_rows(date(2026, 12, 1), date(2026, 12, 31))
+        with patch.object(TrackingSystemService, 'converted_sales', return_value=[CONVERTED]) as feed:
+            (row,) = _repo().get_converted_sale_rows(date(2026, 12, 1), date(2026, 12, 31))
         feed.assert_called_once_with(date(2026, 12, 1), date(2026, 12, 31))
         assert row['EMPLOYEE_SID'] == str(EMP) and row['EMPLOYEE_USERNAME'] == 'SALES_TWO'
         assert row['DOC_STORE_CODE'] == 'RHN' and row['STORE_CODE'] == 'RHN'
@@ -63,6 +64,13 @@ class TestRows:
         assert row['DISCOUNT_RATE'] == 0.2
         assert row['QTY_SOLD'] == 1.0
 
+    def test_a_slip_keeps_its_label_and_source(self):
+        slip = {**CONVERTED, 'source': 'slip', 'bill': 'SLIP-RWR-2494'}
+        with patch.object(TrackingSystemService, 'converted_sales', return_value=[slip]):
+            (row,) = _repo().get_converted_sale_rows(date(2026, 12, 1), date(2026, 12, 31))
+        assert row['BILL_NUMBER'] == 'SLIP-RWR-2494'
+        assert row['SALE_ID'] == 'SLIP:900000000000000101'
+
     def test_jewelry_vendor(self):
         repo = _repo()
         base = repo.execute_query.side_effect
@@ -72,34 +80,34 @@ class TestRows:
             return [{**r, 'VENDOR_CODE': 'TED'} if 'VENDOR_CODE' in r else r for r in rows]
 
         repo.execute_query.side_effect = jewel
-        with patch.object(TrackingSystemService, 'rtv_sales', return_value=[CONVERTED]):
-            (row,) = repo.get_rtv_sale_rows(date(2026, 12, 1), date(2026, 12, 31))
+        with patch.object(TrackingSystemService, 'converted_sales', return_value=[CONVERTED]):
+            (row,) = repo.get_converted_sale_rows(date(2026, 12, 1), date(2026, 12, 31))
         assert row['IS_JEWELRY'] == 1
 
     @pytest.mark.parametrize('revenue,rate', [(12_000_000.0, 0.0), (4_000_000.0, 0.6), (0.0, 1.0)])
     def test_discount_rate_is_clamped(self, revenue, rate):
-        with patch.object(TrackingSystemService, 'rtv_sales',
+        with patch.object(TrackingSystemService, 'converted_sales',
                           return_value=[{**CONVERTED, 'entered_revenue': revenue}]):
-            (row,) = _repo().get_rtv_sale_rows(date(2026, 12, 1), date(2026, 12, 31))
+            (row,) = _repo().get_converted_sale_rows(date(2026, 12, 1), date(2026, 12, 31))
         assert row['DISCOUNT_RATE'] == rate
 
     @pytest.mark.parametrize('feed', [None, RuntimeError('db down')])
     def test_a_feed_failure_gives_no_rows_not_an_error(self, feed):
         kw = {'side_effect': feed} if isinstance(feed, Exception) else {'return_value': feed}
-        with patch.object(TrackingSystemService, 'rtv_sales', **kw):
-            assert _repo().get_rtv_sale_rows(date(2026, 12, 1), date(2026, 12, 31)) == []
+        with patch.object(TrackingSystemService, 'converted_sales', **kw):
+            assert _repo().get_converted_sale_rows(date(2026, 12, 1), date(2026, 12, 31)) == []
 
     def test_an_oracle_failure_gives_no_rows(self):
         repo = _repo()
         repo.execute_query.side_effect = RuntimeError('ORA-12541')
-        with patch.object(TrackingSystemService, 'rtv_sales', return_value=[CONVERTED]):
-            assert repo.get_rtv_sale_rows(date(2026, 12, 1), date(2026, 12, 31)) == []
+        with patch.object(TrackingSystemService, 'converted_sales', return_value=[CONVERTED]):
+            assert repo.get_converted_sale_rows(date(2026, 12, 1), date(2026, 12, 31)) == []
 
 
 class TestAllSalesData:
 
     def test_the_month_includes_converted_sales(self):
-        with patch.object(TrackingSystemService, 'rtv_sales', return_value=[CONVERTED]) as feed:
+        with patch.object(TrackingSystemService, 'converted_sales', return_value=[CONVERTED]) as feed:
             df = _repo().get_all_sales_data(2026, 12)
         feed.assert_called_once_with(date(2026, 12, 1), date(2026, 12, 31))
         assert len(df) == 1
@@ -131,9 +139,9 @@ def test_a_converted_sale_earns_what_the_same_oracle_sale_would():
             month=12, year=2026, employees=employees)
         return out.iloc[0]
 
-    with patch.object(TrackingSystemService, 'rtv_sales', return_value=[CONVERTED]):
+    with patch.object(TrackingSystemService, 'converted_sales', return_value=[CONVERTED]):
         converted = commission(_repo().get_all_sales_data(2026, 12))
-    with patch.object(TrackingSystemService, 'rtv_sales', return_value=[]):
+    with patch.object(TrackingSystemService, 'converted_sales', return_value=[]):
         oracle = commission(_repo(sales=(), oracle_sales=[_oracle_equivalent()])
                             .get_all_sales_data(2026, 12))
     assert converted['total'] > 0

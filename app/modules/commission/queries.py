@@ -292,13 +292,14 @@ class CommissionQueries:
           AND d.invc_post_date <= TO_DATE(:end_date, 'YYYY-MM-DD HH24:MI:SS')
     """
 
-    # Converted RTV sales (tracking_system 1.2.0) are sales Oracle does not
-    # have: a return to supplier that was really sold. They are added to
+    # Converted sales (tracking_system 1.2.0) are sales Oracle does not
+    # have: a return to supplier, or a transfer into the hold store, that was
+    # really sold. They are added to
     # ALL_SALES_DATA in the repository, and need from Oracle only what that
     # query derives per line: the item's vendor code, category and department,
     # and the salesperson's base store. `{item_sids}` / `{employee_sids}` are
     # bind placeholder lists built in Python.
-    RTV_SALE_ITEMS = """
+    CONVERTED_SALE_ITEMS = """
         SELECT
             i.SID                                                                 as item_sid,
             v.VEND_CODE                                                           as vendor_code,
@@ -311,7 +312,7 @@ class CommissionQueries:
         WHERE i.SID IN ({item_sids})
     """
 
-    RTV_SALE_EMPLOYEES = """
+    CONVERTED_SALE_EMPLOYEES = """
         SELECT emp.SID as employee_sid, s.STORE_CODE as store_code
         FROM EMPLOYEE emp
         LEFT JOIN STORE s ON emp.BASE_STORE_SID = s.SID

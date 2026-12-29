@@ -3,19 +3,20 @@
 All notable changes to this module. Versioning per
 [CLAUDE.md → Branch & Version Conventions](../../../CLAUDE.md).
 
-## [3.4.0] — 2026-12-28
+## [3.4.0] — 2026-12-29
 
-### Added — converted RTV sales count in commission
+### Added — converted sales count in commission
 
-tracking_system 1.2.0 lets a return to supplier be recorded as a sale, with a
-store and salesperson the user picks. The user: "Count into the commission …
-just show the total number and the coresponding commission (dont separate
-commission source)".
+tracking_system 1.2.0 lets a return to supplier, or a transfer into LOA, be
+recorded as a sale, with a store and salesperson the user picks. The user:
+"Count into the commission … just show the total number and the coresponding
+commission (dont separate commission source)".
 
 - `CommissionRepository.get_all_sales_data` appends them (via
-  `get_rtv_sale_rows`) for the month, shaped like `ALL_SALES_DATA` rows:
+  `get_converted_sale_rows`) for the month, shaped like `ALL_SALES_DATA` rows:
   salesperson and doc store as picked, base store from `EMPLOYEE`, vendor /
-  category / department from the item, bill `RTV-<no>`.
+  category / department from the item, bill as labelled (`RTV-2029`,
+  `SLIP-RWR-2494`), `SALE_ID` `RTV:<line>` / `SLIP:<line>`.
 - Revenue received has no VAT, so it is `revenue_before_vat`; with VAT is ×1.1,
   the flat rate of CR #20. Discount rate = 1 − revenue ÷ retail value ex VAT,
   clamped to 0–1, which decides FP vs MD as for an Oracle line.

@@ -91,11 +91,11 @@ DATA_ROUTES = [
     ('get', '/api/v1/tracking-system/out/search?q=ab'),
     ('post', '/api/v1/tracking-system/out'),
     ('delete', '/api/v1/tracking-system/out/1'),
-    ('get', '/api/v1/tracking-system/out/rtv'),
-    ('get', '/api/v1/tracking-system/out/rtv/search?q=2055'),
-    ('get', '/api/v1/tracking-system/out/rtv/options'),
-    ('post', '/api/v1/tracking-system/out/rtv'),
-    ('delete', '/api/v1/tracking-system/out/rtv/1'),
+    ('get', '/api/v1/tracking-system/out/converted'),
+    ('get', '/api/v1/tracking-system/out/converted/search?q=2055'),
+    ('get', '/api/v1/tracking-system/out/converted/options'),
+    ('post', '/api/v1/tracking-system/out/converted'),
+    ('delete', '/api/v1/tracking-system/out/converted/1'),
 ]
 
 
@@ -113,7 +113,7 @@ class TestDataRoutes:
         assert r.status_code == 403 and r.get_json()['code'] == 'LOCKED'
         for name in ('list_in', 'list_out', 'search_items', 'search_lines',
                      'import_in', 'import_out', 'delete', 'lookup_upcs',
-                     'list_rtv', 'search_rtv', 'rtv_options', 'import_rtv'):
+                     'list_converted', 'search_convertible', 'convert_options', 'import_converted'):
             getattr(svc, name).assert_not_called()
 
     def test_wiring(self, client, auth):
@@ -164,21 +164,21 @@ class TestCors:
         assert 'authorization' in allowed
 
 
-class TestRtvRoutes:
+class TestConvertedRoutes:
 
     def test_wiring(self, client, auth):
         UH = {**H, 'X-Unlock-Token': 'u'}
         with patch(SERVICE) as svc:
             svc.verify_unlock.return_value = True
-            for name in ('list_rtv', 'search_rtv', 'rtv_options', 'import_rtv', 'delete'):
+            for name in ('list_converted', 'search_convertible', 'convert_options', 'import_converted', 'delete'):
                 getattr(svc, name).return_value = {'success': True}
-            assert client.get('/api/v1/tracking-system/out/rtv', headers=UH).status_code == 200
-            client.get('/api/v1/tracking-system/out/rtv/search?q=RTV-2055', headers=UH)
-            client.get('/api/v1/tracking-system/out/rtv/options', headers=UH)
-            client.post('/api/v1/tracking-system/out/rtv', json={'lines': [1]}, headers=UH)
-            client.delete('/api/v1/tracking-system/out/rtv/9', headers=UH)
-        svc.list_rtv.assert_called_once_with()
-        svc.search_rtv.assert_called_once_with('RTV-2055')
-        svc.rtv_options.assert_called_once_with()
-        svc.import_rtv.assert_called_once_with(7, [1])
-        svc.delete.assert_called_once_with('rtv', 9)
+            assert client.get('/api/v1/tracking-system/out/converted', headers=UH).status_code == 200
+            client.get('/api/v1/tracking-system/out/converted/search?q=SLIP-RWR-2494', headers=UH)
+            client.get('/api/v1/tracking-system/out/converted/options', headers=UH)
+            client.post('/api/v1/tracking-system/out/converted', json={'lines': [1]}, headers=UH)
+            client.delete('/api/v1/tracking-system/out/converted/9', headers=UH)
+        svc.list_converted.assert_called_once_with()
+        svc.search_convertible.assert_called_once_with('SLIP-RWR-2494')
+        svc.convert_options.assert_called_once_with()
+        svc.import_converted.assert_called_once_with(7, [1])
+        svc.delete.assert_called_once_with('converted', 9)
