@@ -17,6 +17,7 @@ _ERROR_STATUS = {
     'INVALID_CODE':  403,
     'LOCKED':        403,
     'NOT_FOUND':     404,
+    'IN_USE':        409,
     'RATE_LIMITED':  429,
     'SERVER_ERROR':  500,
 }
@@ -179,3 +180,78 @@ def import_converted():
 @unlock_required
 def delete_converted(row_id):
     return _reply(tracking_system_service.delete('converted', row_id))
+
+
+# ---- Not in Retail Pro (1.3.0): an item bought outside Retail Pro (In tab),
+# sold off the books on a bill the system numbers, OFF-5 (Out tab). Counted
+# in the reconciled custom report and in commission.
+
+@tracking_system_bp.route('/in/manual', methods=['GET'])
+@token_required
+@unlock_required
+def list_manual():
+    return _reply(tracking_system_service.list_manual())
+
+
+@tracking_system_bp.route('/in/manual/options', methods=['GET'])
+@token_required
+@unlock_required
+def manual_options():
+    """Retail Pro's brands, department codes and seasons, for the pickers."""
+    return _reply(tracking_system_service.manual_options())
+
+
+@tracking_system_bp.route('/in/manual', methods=['POST'])
+@token_required
+@unlock_required
+def create_manual():
+    """Body: {"description", "vendor_code", "department", "season", "qty",
+    "unit_cost", "received_date", "upc"?, "alu"?, "retail_price"?}."""
+    return _reply(tracking_system_service.create_manual(g.sid, request.get_json(silent=True)))
+
+
+@tracking_system_bp.route('/in/manual/<int:item_id>', methods=['PUT'])
+@token_required
+@unlock_required
+def update_manual(item_id):
+    return _reply(tracking_system_service.update_manual(
+        g.sid, item_id, request.get_json(silent=True)))
+
+
+@tracking_system_bp.route('/in/manual/<int:item_id>', methods=['DELETE'])
+@token_required
+@unlock_required
+def delete_manual(item_id):
+    return _reply(tracking_system_service.delete_manual(item_id))
+
+
+@tracking_system_bp.route('/out/offbook', methods=['GET'])
+@token_required
+@unlock_required
+def list_offbook():
+    return _reply(tracking_system_service.list_offbook())
+
+
+@tracking_system_bp.route('/out/offbook/search', methods=['GET'])
+@token_required
+@unlock_required
+def search_offbook():
+    """?q= 'NRP-12', a bare item number, or text in UPC / ALU / description / brand."""
+    return _reply(tracking_system_service.search_offbook(request.args.get('q')))
+
+
+@tracking_system_bp.route('/out/offbook', methods=['POST'])
+@token_required
+@unlock_required
+def create_offbook_bill():
+    """Body: {"store", "employee_sid", "sale_date"?, "lines": [{"item_id",
+    "qty", "entered_revenue"}]} → {"bill": "OFF-5", ...}. All or nothing."""
+    return _reply(tracking_system_service.create_offbook_bill(
+        g.sid, request.get_json(silent=True)))
+
+
+@tracking_system_bp.route('/out/offbook/<int:line_id>', methods=['DELETE'])
+@token_required
+@unlock_required
+def delete_offbook_line(line_id):
+    return _reply(tracking_system_service.delete_offbook_line(line_id))

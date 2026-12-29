@@ -548,6 +548,9 @@ def facts_for(cur, query: Dict[str, Any]) -> List[Dict[str, Any]]:
     # query: the route puts them in `query['reconcile']['converted']`, and
     # only for a user on the tracking system's allowlist.
     converted = (query.get('reconcile') or {}).get('converted') or []
+    # Items not in Retail Pro (tracking 1.3.0), received outside Oracle:
+    # ADDED to Imports and to sell-through's received side, the same way.
+    manual = (query.get('reconcile') or {}).get('manual') or []
 
     if subject == 'sales':
         rows = _fetch(cur, EngineQueries.SALE_LINES, binds, where, where_binds)
@@ -563,6 +566,8 @@ def facts_for(cur, query: Dict[str, Any]) -> List[Dict[str, Any]]:
                       where, where_binds)
     for r in receipts:
         _derive(r, query)
+
+    receipts += _manual_receipt_rows(query, manual)
 
     if subject == 'imports':
         # Imports carry no returns — `vou_type = 0` already excludes
@@ -583,7 +588,8 @@ def facts_for(cur, query: Dict[str, Any]) -> List[Dict[str, Any]]:
     # A converted unit is SOLD, and it stays RECEIVED: receipts here are
     # `vou_type = 0` only, so neither the RTV nor the transfer ever took it
     # off the received side (the user: "the item is not considered returned
-    # but still received and sold"). Only the sold side gains it.
+    # but still received and sold"). Only the sold side gains it. An off-book
+    # sale is sold too, against the item's own receipt above (same item code).
     sold += [{'item_sid': r['item_sid'], 'sale_date': r['sale_date'], 'qty': int(r['qty'])}
              for r in _converted_in_period(query, converted)]
     return _sell_through_facts(receipts, sold)
@@ -591,6 +597,53 @@ def facts_for(cur, query: Dict[str, Any]) -> List[Dict[str, Any]]:
 
 # Item sids per Oracle IN list for the converted-sale product read.
 _SID_CHUNK = 500
+
+
+def _manual_product(item_sid: Any, product: Dict[str, Any]) -> Dict[str, Any]:
+    """An item not in Retail Pro (tracking 1.3.0) as `_PRODUCT_COLS` would
+    read it, from the fields the user picked off Retail Pro's own lists, so it
+    groups beside Oracle's items: brand is the vendor name, and department is
+    a raw DCS code split into gender + department by the SQL's rule. No
+    category or size was asked for, so both fall to the unknown bucket."""
+    dcs = product.get('department') or ''
+    no_gender = dcs in ('COSM', 'HOME')
+    return {
+        'item_sid': item_sid,
+        'alu': product.get('alu'),
+        'brand': product.get('brand') or ' ',
+        'description': product.get('description'),
+        'season': product.get('season'),
+        'gender': None if no_gender or not dcs else dcs[:1],
+        'department': dcs if no_gender else (dcs[1:] or None),
+        'category': None,
+        'item_size': None,
+        'dcs_code': dcs or None,
+    }
+
+
+def _manual_receipt_rows(query: Dict[str, Any], manual: List[Dict[str, Any]]
+                         ) -> List[Dict[str, Any]]:
+    """Items not in Retail Pro received in the period, as RECEIPT_LINES rows:
+    receiving is the item code ('NRP-12'), cost the entered unit cost × qty.
+    The SQL never saw them, so ALL filters are applied here."""
+    lo, hi = query['from'].isoformat(), query['to'].isoformat()
+    rows = []
+    for m in manual:
+        if not lo <= (m.get('received_date') or '') <= hi:
+            continue
+        qty = int(m.get('qty') or 0)
+        row = {
+            **_manual_product(m['item_sid'], m.get('product') or {}),
+            'line_date': m['received_date'],
+            'receiving': m.get('receiving') or m['item_sid'],
+            'store': m.get('store'),
+            'received_units': qty,
+            'received_cost': float(m.get('unit_cost') or 0.0) * qty,
+        }
+        _derive(row, query)
+        if matches(_receipt_fact(row), query['filters']):
+            rows.append(row)
+    return rows
 
 
 def _converted_in_period(query: Dict[str, Any], converted: List[Dict[str, Any]]
@@ -609,9 +662,10 @@ def _converted_sale_facts(cur, query: Dict[str, Any],
         rule for an unofficial amount), on the user's chosen store and date;
       · FP when that revenue is at least 70% of the line's retail value ex
         VAT, the same 0.7 rule as `_IS_FP` for an Oracle line;
-      · no customer, so a walk-in; bill `RTV-2029` / `SLIP-RWR-2494`;
-        `line_id` None so no
-        Out-tab delta can land on one.
+      · no customer, so a walk-in; bill `RTV-2029` / `SLIP-RWR-2494`, or
+        `OFF-5` for an off-book sale of an item not in Retail Pro, whose
+        product comes with it (`_manual_product`) rather than from Oracle;
+        `line_id` None so no Out-tab delta can land on one.
 
     The SQL half of the filters never saw these rows, so ALL filters are
     applied here; `run_query` then re-tests only its Python half.
@@ -619,7 +673,9 @@ def _converted_sale_facts(cur, query: Dict[str, Any],
     inside = _converted_in_period(query, converted)
     if not inside:
         return []
-    sids = sorted({int(r['item_sid']) for r in inside})
+    # An off-book sale (tracking 1.3.0) brings its product along: its item
+    # is not in Oracle to read.
+    sids = sorted({int(r['item_sid']) for r in inside if not r.get('product')})
     products: Dict[int, Dict[str, Any]] = {}
     for start in range(0, len(sids), _SID_CHUNK):
         chunk = sids[start:start + _SID_CHUNK]
@@ -632,8 +688,10 @@ def _converted_sale_facts(cur, query: Dict[str, Any],
         revenue = float(r.get('entered_revenue') or 0.0)
         retail = float(r.get('retail_ex_vat') or 0.0)
         bill = r.get('bill') or 'CONVERTED'
+        product = (_manual_product(r['item_sid'], r['product']) if r.get('product')
+                   else products.get(int(r['item_sid']), {'item_sid': int(r['item_sid'])}))
         row = {
-            **products.get(int(r['item_sid']), {'item_sid': int(r['item_sid'])}),
+            **product,
             'line_date': r['sale_date'],
             'bill_id': bill,
             'line_id': None,

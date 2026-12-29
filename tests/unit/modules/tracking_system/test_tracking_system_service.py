@@ -204,6 +204,8 @@ class TestReconciliationDeltas:
             [('slip', 900000000000000101, 2494, 'RWR', date(2026, 12, 20), 'RWR',
               900000000000000202, 'SALES_TWO', 900000000000000303, Decimal('2'),
               Decimal('38320370.37'), Decimal('30000000'))],
+            [],     # off-book sales
+            [],     # items not in Retail Pro
         ]
         # The cursor is closed when its `with` block ends: every read is inside it.
         closed = {'v': False}
@@ -222,7 +224,8 @@ class TestReconciliationDeltas:
                                     'employee_sid': 900000000000000202,
                                     'employee_username': 'SALES_TWO',
                                     'item_sid': 900000000000000303, 'qty': 2.0,
-                                    'retail_ex_vat': 38320370.37, 'entered_revenue': 30000000.0}]}
+                                    'retail_ex_vat': 38320370.37, 'entered_revenue': 30000000.0}],
+                     'manual': []}
         sql = ' '.join(c.args[0] for c in cur.execute.call_args_list)
         assert 'entered_revenue - oracle_revenue' in sql
         assert 'entered_unit_cost - landed_unit_cost' in sql

@@ -3,6 +3,17 @@
 All notable changes to this module. Versioning per
 [CLAUDE.md → Branch & Version Conventions](../../../CLAUDE.md).
 
+## [3.5.0] — 2026-12-29
+
+### Added — off-book sales count in commission
+
+tracking_system 1.3.0's off-book sales (items not in Retail Pro, bill `OFF-5`)
+come through the same `converted_sales` feed and count like converted sales,
+for the salesperson and store picked. Vendor code and department are the ones
+the user picked for the item (there is no Oracle item to read); category is
+empty, so the category-based jewellery rule (ROM earrings) never applies to one.
+SALE_ID `OFFBOOK:<line id>`.
+
 ## [3.4.0] — 2026-12-29
 
 ### Added — converted sales count in commission

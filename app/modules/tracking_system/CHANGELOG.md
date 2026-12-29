@@ -1,5 +1,40 @@
 # Tracking System — Changelog
 
+## 1.3.0 — 2026-12-29
+
+### Added — items not in Retail Pro, and their off-book sales
+
+The user: "add a function to import an item into the tracking system (the item
+doesnt exist in retail pro) in the In tab", and "the item can be search and
+sold off book in the out tab, system auto generate bill code and number".
+
+- **In tab:** `POST /in/manual` records one item: description, brand
+  (`vendor_code`), department (DCS code) and season, all checked against Retail
+  Pro's own lists (`GET /in/manual/options`); qty (whole units), unit cost,
+  received date; UPC, ALU and the tag price (incl. VAT, kept with its rate, 8%)
+  optional. The brand name is Retail Pro's, never the client's. Item code
+  `NRP-12` (its id). Its whole cost is tracking cost: nothing of it is in
+  Oracle. `GET /in/manual` (with `sold_qty`), `PUT /in/manual/<id>` (qty not
+  below the units sold, received date not after the first sale),
+  `DELETE /in/manual/<id>` (refused with `IN_USE` / 409 once sold).
+- **Out tab:** `GET /out/offbook/search?q=` finds items with units left by
+  `NRP-12`, a bare number, or text in UPC / ALU / description / brand.
+  `POST /out/offbook` saves one bill, `{store, employee_sid, sale_date?, lines:
+  [{item_id, qty, entered_revenue}]}`, numbered by the system `OFF-5` (its id).
+  Store and salesperson are checked against Oracle like a converted sale; the
+  date defaults to today and may not precede an item's receipt; units are
+  checked against what is left under a row lock. Revenue is what was received,
+  no VAT. `GET /out/offbook` lists the lines; `DELETE /out/offbook/<line_id>`
+  drops a line, and its bill when it was the last one.
+- **Feeds:** `reconciliation_deltas()` adds `'manual'` (each item as a receipt
+  at HQ on its received date) and appends off-book sales to `'converted'`;
+  `converted_sales()` returns them too, for commission. An off-book row has
+  `source` 'offbook', `item_sid` the item code and a `product` dict in place of
+  an Oracle read. With no tag price its retail value is its revenue: full price.
+- New tables **`tracking_manual_items`**, **`tracking_offbook_bills`**,
+  **`tracking_offbook_lines`**. **Needs `TrackingSystemService().init_database()`
+  after deploy.**
+
 ## 1.2.0 — 2026-12-29
 
 ### Added — Convert to sale (the Out tab): returns to supplier and LOA transfers

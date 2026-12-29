@@ -71,6 +71,25 @@ class TestRows:
         assert row['BILL_NUMBER'] == 'SLIP-RWR-2494'
         assert row['SALE_ID'] == 'SLIP:900000000000000101'
 
+    def test_an_offbook_sale_uses_its_own_product_and_reads_no_oracle_item(self):
+        """An item not in Retail Pro (tracking 1.3.0): vendor and department as
+        the user picked them; there is no Oracle item to read."""
+        offbook = {**CONVERTED, 'source': 'offbook', 'line_id': 7, 'bill': 'OFF-5',
+                   'item_sid': 'NRP-12', 'retail_ex_vat': 8_000_000.0,
+                   'product': {'upc': None, 'alu': 'X-1', 'description': 'COAT', 'brand': 'THEORY',
+                               'vendor_code': 'THE', 'department': 'WRTW', 'season': 'FW26'}}
+        repo = _repo()
+        with patch.object(TrackingSystemService, 'converted_sales', return_value=[offbook]):
+            (row,) = repo.get_converted_sale_rows(date(2026, 12, 1), date(2026, 12, 31))
+        assert row['SALE_ID'] == 'OFFBOOK:7' and row['BILL_NUMBER'] == 'OFF-5'
+        assert row['VENDOR_CODE'] == 'THE' and row['DEPARTMENT'] == 'WRTW'
+        assert row['CATEGORY'] is None and row['UPC'] is None
+        # No tag price: the retail value is the revenue, so full price.
+        assert row['DISCOUNT_RATE'] == 0.0 and row['REVENUE_BEFORE_VAT'] == 8_000_000
+        assert row['EMPLOYEE_SID'] == str(EMP) and row['STORE_CODE'] == 'RHN'
+        sqls = [c.args[0] for c in repo.execute_query.call_args_list]
+        assert not any('INVN_SBS_ITEM i' in q for q in sqls)
+
     def test_jewelry_vendor(self):
         repo = _repo()
         base = repo.execute_query.side_effect

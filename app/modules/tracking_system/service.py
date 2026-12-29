@@ -43,6 +43,10 @@ filled by importing from Oracle and typing the real figure:
         carries no VAT; Oracle's figure is taken ex-VAT to compare like with
         like.
 
+  Not in Retail Pro (1.3.0) — an item bought outside Retail Pro, entered by
+        hand on the In tab (its whole cost is tracking cost), and sold off the
+        books on the Out tab on a bill the system numbers (OFF-5).
+
 Item details, landed cost and Oracle revenue are SNAPSHOTTED at import, so a
 recorded entry does not drift when Oracle is edited later. Importing the same
 item and year (In) or line (Out) again updates that row rather than adding another.
@@ -170,6 +174,34 @@ CONVERTED_SALE_MIN_DATE = date(2024, 1, 1)
 HOLD_STORE = 'LOA'
 
 CONVERT_SOURCES = ('rtv', 'slip')
+
+# 1.3.0: an item that does not exist in Retail Pro, bought and sold off the
+# books (user, 2026-12-29). Recorded on the In tab with product fields picked
+# from Retail Pro's own lists; sold on the Out tab on a bill the system
+# numbers. Item code 'NRP-12', bill 'OFF-5': both are the row id, so they are
+# unique and never reused. Neither prefix can be a store code (those are
+# three letters), so a label cannot be mistaken for a Retail Pro bill.
+MANUAL_ITEM_PREFIX = 'NRP'
+OFFBOOK_BILL_PREFIX = 'OFF'
+# Where the items count as received in a reconciled Imports report: 1,070 of
+# Retail Pro's 1,081 posted receipts are at HQ.
+MANUAL_RECEIVE_STORE = 'HQ'
+MANUAL_MIN_DATE = date(2020, 1, 1)
+# VAT in a tag price, kept per item so a later rate change leaves it alone
+# (8% on 99.8% of the last year's receipt lines).
+DEFAULT_VAT_PERC = Decimal('8')
+MAX_MANUAL_QTY = 100000
+MAX_BILL_LINES = 100
+_SEASON_RE = re.compile(r'^[A-Z]{2}\d{2}$')
+_MANUAL_CODE_RE = re.compile(rf'^(?:{MANUAL_ITEM_PREFIX}\s*-?\s*)?(\d{{1,9}})$', re.IGNORECASE)
+
+
+def manual_code(item_id: Any) -> str:
+    return f'{MANUAL_ITEM_PREFIX}-{int(item_id)}'
+
+
+def offbook_bill(bill_id: Any) -> str:
+    return f'{OFFBOOK_BILL_PREFIX}-{int(bill_id)}'
 
 
 def parse_bill_no(q: str) -> Optional[tuple]:
@@ -367,6 +399,72 @@ class TrackingSystemService:
                     CREATE INDEX IF NOT EXISTS ix_tracking_converted_sales_sale_date
                     ON tracking_converted_sales (sale_date)
                 ''')
+                # 1.3.0: items not in Retail Pro (In tab). Brand, department
+                # and season are picked from Retail Pro's lists, so reports
+                # group them beside Oracle's items. `retail_price` is the tag
+                # price per unit incl. `vat_perc`; NULL = not known, and a sale
+                # of it then counts as full price.
+                cur.execute('''
+                    CREATE TABLE IF NOT EXISTS tracking_manual_items (
+                        id                BIGSERIAL PRIMARY KEY,
+                        upc               VARCHAR(50),
+                        alu               VARCHAR(100),
+                        description       TEXT NOT NULL,
+                        vendor_code       VARCHAR(20) NOT NULL,
+                        brand             VARCHAR(255) NOT NULL,
+                        department        VARCHAR(50) NOT NULL,
+                        season            VARCHAR(50) NOT NULL,
+                        qty               INTEGER NOT NULL CHECK (qty > 0),
+                        unit_cost         NUMERIC(18, 2) NOT NULL CHECK (unit_cost >= 0),
+                        retail_price      NUMERIC(18, 2) CHECK (retail_price >= 0),
+                        vat_perc          NUMERIC(5, 2) NOT NULL DEFAULT 8,
+                        received_date     DATE NOT NULL,
+                        created_by        BIGINT REFERENCES users(sid) ON DELETE SET NULL,
+                        created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                        updated_by        BIGINT REFERENCES users(sid) ON DELETE SET NULL,
+                        updated_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    )
+                ''')
+                # Off-book bills (Out tab): one per save, numbered by its id.
+                # Lines may not outlive their bill, and an item that has been
+                # sold may not be deleted (RESTRICT).
+                cur.execute('''
+                    CREATE TABLE IF NOT EXISTS tracking_offbook_bills (
+                        id                BIGSERIAL PRIMARY KEY,
+                        sale_date         DATE NOT NULL,
+                        store             VARCHAR(20) NOT NULL,
+                        employee_sid      BIGINT NOT NULL,
+                        employee_username VARCHAR(100),
+                        employee_name     VARCHAR(255),
+                        created_by        BIGINT REFERENCES users(sid) ON DELETE SET NULL,
+                        created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    )
+                ''')
+                cur.execute('''
+                    CREATE TABLE IF NOT EXISTS tracking_offbook_lines (
+                        id                BIGSERIAL PRIMARY KEY,
+                        bill_id           BIGINT NOT NULL
+                                          REFERENCES tracking_offbook_bills(id) ON DELETE CASCADE,
+                        item_id           BIGINT NOT NULL
+                                          REFERENCES tracking_manual_items(id) ON DELETE RESTRICT,
+                        qty               INTEGER NOT NULL CHECK (qty > 0),
+                        entered_revenue   NUMERIC(18, 2) NOT NULL CHECK (entered_revenue >= 0),
+                        created_by        BIGINT REFERENCES users(sid) ON DELETE SET NULL,
+                        created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                    )
+                ''')
+                cur.execute('''
+                    CREATE INDEX IF NOT EXISTS ix_tracking_offbook_lines_item
+                    ON tracking_offbook_lines (item_id)
+                ''')
+                cur.execute('''
+                    CREATE INDEX IF NOT EXISTS ix_tracking_offbook_lines_bill
+                    ON tracking_offbook_lines (bill_id)
+                ''')
+                cur.execute('''
+                    CREATE INDEX IF NOT EXISTS ix_tracking_offbook_bills_sale_date
+                    ON tracking_offbook_bills (sale_date)
+                ''')
             conn.commit()
             return {'success': True}
         except Exception as e:
@@ -515,11 +613,13 @@ class TrackingSystemService:
 
             {'out': {line_id: entered_revenue - oracle_revenue},
              'in':  {(item_sid, year or None): entered_unit_cost - landed_unit_cost},
-             'converted': [converted sale, see `converted_sales`]}
+             'converted': [converted or off-book sale, see `converted_sales`],
+             'manual': [receipt of an item not in Retail Pro, see `_manual_receipts`]}
 
         `out` is per bill line, exactly the tracking revenue the Out tab
         shows (a return line is negative here, as on that tab). `converted` are
-        sales Oracle does not have at all: the caller ADDS them. `in` is per
+        sales Oracle does not have at all, and `manual` receipts it does not
+        have: the caller ADDS both. `in` is per
         UNIT: the caller multiplies by the units it counts. None when the
         database cannot answer, so a caller can refuse rather than show
         system figures as if reconciled.
@@ -536,8 +636,9 @@ class TrackingSystemService:
                             'FROM tracking_in_items')
                 in_ = {(int(sid), int(yr) if yr is not None else None): float(d)
                        for sid, yr, d in cur.fetchall()}
-                converted = self._converted_sales(cur)
-            return {'out': out, 'in': in_, 'converted': converted}
+                converted = self._converted_sales(cur) + self._offbook_sales(cur)
+                manual = self._manual_receipts(cur)
+            return {'out': out, 'in': in_, 'converted': converted, 'manual': manual}
         except Exception:
             logger.exception('tracking_system reconciliation_deltas failed')
             return None
@@ -575,6 +676,77 @@ class TrackingSystemService:
             })
         return out
 
+    _PRODUCT_KEYS = ('upc', 'alu', 'description', 'brand', 'vendor_code', 'department', 'season')
+
+    @staticmethod
+    def _unit_ex_vat(retail_price: Any, vat_perc: Any) -> Optional[float]:
+        """A tag price incl. VAT → ex VAT, per unit; None when not known."""
+        if retail_price is None:
+            return None
+        return float(Decimal(retail_price) / (1 + Decimal(vat_perc or 0) / 100))
+
+    @classmethod
+    def _offbook_sales(cls, cur, date_from: Optional[date] = None,
+                       date_to: Optional[date] = None) -> List[Dict[str, Any]]:
+        """Off-book sales lines, shaped like `_converted_sales` rows plus
+        `product`. With no tag price the line's retail value is its revenue, so
+        it is full price: the reports' 0.7 rule and commission's discount both
+        read it that way."""
+        sql = ('SELECT l.id, b.id, b.sale_date, b.store, b.employee_sid, b.employee_username, '
+               'i.id, l.qty, l.entered_revenue, i.retail_price, i.vat_perc, '
+               + ', '.join(f'i.{k}' for k in cls._PRODUCT_KEYS) +
+               ' FROM tracking_offbook_lines l'
+               ' JOIN tracking_offbook_bills b ON b.id = l.bill_id'
+               ' JOIN tracking_manual_items i ON i.id = l.item_id')
+        binds: List[Any] = []
+        if date_from is not None and date_to is not None:
+            sql += ' WHERE b.sale_date BETWEEN %s AND %s'
+            binds = [date_from, date_to]
+        cur.execute(sql + ' ORDER BY b.sale_date, b.id, l.id', binds)
+        out = []
+        for r in cur.fetchall():
+            (line_id, bill_id, sale_date, store, emp_sid, emp_user, item_id,
+             qty, revenue, retail, vat) = r[:11]
+            unit = cls._unit_ex_vat(retail, vat)
+            out.append({
+                'source': 'offbook',
+                'line_id': int(line_id),
+                'bill': offbook_bill(bill_id),
+                'sale_date': sale_date.isoformat(),
+                'store': store,
+                'employee_sid': int(emp_sid),
+                'employee_username': emp_user,
+                'item_sid': manual_code(item_id),
+                'qty': float(qty),
+                'retail_ex_vat': float(revenue) if unit is None else round(unit * int(qty), 2),
+                'entered_revenue': float(revenue),
+                'product': dict(zip(cls._PRODUCT_KEYS, r[11:])),
+            })
+        return out
+
+    @classmethod
+    def _manual_receipts(cls, cur) -> List[Dict[str, Any]]:
+        """Items not in Retail Pro as receipts, for a reconciled Imports and
+        sell-through: {item_sid 'NRP-12', receiving 'NRP-12', received_date,
+        store, qty, unit_cost, product}. Off-book sales of an item carry the
+        same `item_sid`, so sell-through matches them to it."""
+        cur.execute('SELECT id, received_date, qty, unit_cost, '
+                    + ', '.join(cls._PRODUCT_KEYS) +
+                    ' FROM tracking_manual_items ORDER BY received_date, id')
+        out = []
+        for r in cur.fetchall():
+            code = manual_code(r[0])
+            out.append({
+                'item_sid': code,
+                'receiving': code,
+                'received_date': r[1].isoformat(),
+                'store': MANUAL_RECEIVE_STORE,
+                'qty': int(r[2]),
+                'unit_cost': float(r[3]),
+                'product': dict(zip(cls._PRODUCT_KEYS, r[4:])),
+            })
+        return out
+
     def converted_sales(self, date_from: date, date_to: date) -> Optional[List[Dict[str, Any]]]:
         """Converted sales dated `date_from`..`date_to` (inclusive), for
         commission. Not gated: commission counts them for everyone, by the
@@ -585,14 +757,23 @@ class TrackingSystemService:
              item_sid, qty, retail_ex_vat, entered_revenue}
 
         `entered_revenue` is the revenue actually received, with no VAT
-        (unofficial, the Out tab's rule). None when the database cannot answer.
+        (unofficial, the Out tab's rule). Off-book sales of items not in
+        Retail Pro come in the same list, with `source` 'offbook', bill
+        'OFF-5', `item_sid` the item code 'NRP-12' (a string: there is no
+        Oracle item) and a `product` dict to use in place of an Oracle read:
+
+            {upc, alu, description, brand, vendor_code, department (DCS code),
+             season}
+
+        None when the database cannot answer.
         """
         conn = get_postgres_connection()
         if conn is None:
             return None
         try:
             with conn.cursor() as cur:
-                return self._converted_sales(cur, date_from, date_to)
+                return (self._converted_sales(cur, date_from, date_to)
+                        + self._offbook_sales(cur, date_from, date_to))
         except Exception:
             logger.exception('tracking_system converted_sales failed')
             return None
@@ -1211,6 +1392,444 @@ class TrackingSystemService:
         except Exception:
             conn.rollback()
             logger.exception('tracking_system delete from %s failed', table)
+            return {'success': False, 'code': 'SERVER_ERROR', 'error': 'Delete failed'}
+        finally:
+            conn.close()
+
+    # ================================================ Not in Retail Pro (1.3.0)
+    # An item bought outside Retail Pro (In tab) and sold off the books on a
+    # bill the system numbers (Out tab). Both live only here. The reconciled
+    # custom report counts the item as received and its sales as sold; commission
+    # counts the sales for the salesperson picked, like a converted sale.
+
+    def _manual_lists(self, cur) -> Dict[str, Any]:
+        cur.execute(TrackingQueries.BRANDS)
+        brands = [{'vendor_code': r['vendor_code'], 'brand': r['brand']} for r in _rows(cur)]
+        cur.execute(TrackingQueries.DEPARTMENTS)
+        departments = [r[0] for r in cur.fetchall()]
+        cur.execute(TrackingQueries.SEASONS)
+        seasons = sorted({str(r[0]).strip().upper() for r in cur.fetchall()
+                          if r[0] and _SEASON_RE.match(str(r[0]).strip().upper())},
+                         key=lambda s: (-int(s[2:]), s[:2]))
+        return {'brands': brands, 'departments': departments, 'seasons': seasons}
+
+    def manual_options(self) -> Dict[str, Any]:
+        """Pick lists for an item not in Retail Pro: brands (vendor code and
+        name), department (DCS) codes and seasons, newest season first."""
+        conn = get_oracle_connection()
+        if conn is None:
+            return {'success': False, 'code': 'SERVER_ERROR', 'error': 'Oracle unavailable'}
+        try:
+            return {'success': True, **self._manual_lists(conn.cursor())}
+        except Exception:
+            logger.exception('tracking_system manual_options failed')
+            return {'success': False, 'code': 'SERVER_ERROR', 'error': 'Load failed'}
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _text(value: Any, limit: int) -> Optional[str]:
+        """A trimmed string, '' and None → None. Raises ValueError past `limit`."""
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            raise ValueError
+        value = value.strip()
+        if len(value) > limit:
+            raise ValueError
+        return value or None
+
+    def _clean_manual(self, body: Any, lists: Dict[str, Any], today: date) -> tuple:
+        """Validate an item body → (fields, None) or (None, error)."""
+        if not isinstance(body, dict):
+            return None, 'Send an item'
+        try:
+            description = self._text(body.get('description'), 255)
+            upc = self._text(body.get('upc'), 50)
+            alu = self._text(body.get('alu'), 100)
+        except ValueError:
+            return None, 'Text too long'
+        if not description:
+            return None, 'Enter a description'
+        brands = {b['vendor_code']: b['brand'] for b in lists['brands']}
+        vendor_code = body.get('vendor_code')
+        if vendor_code not in brands:
+            return None, 'Pick a brand'
+        department = body.get('department')
+        if department not in lists['departments']:
+            return None, 'Pick a department'
+        season = body.get('season').strip().upper() if isinstance(body.get('season'), str) else ''
+        if not _SEASON_RE.match(season):
+            return None, 'Pick a season'
+        raw_qty = body.get('qty')
+        qty = _number(raw_qty)
+        if qty is None or qty != qty.to_integral_value() or not 0 < qty <= MAX_MANUAL_QTY:
+            return None, f'qty must be a whole number from 1 to {MAX_MANUAL_QTY}'
+        cost = _number(body.get('unit_cost'))
+        if cost is None or cost < 0:
+            return None, 'unit_cost must be 0 or more'
+        retail = None
+        if body.get('retail_price') not in (None, ''):
+            retail = _number(body.get('retail_price'))
+            if retail is None or retail < 0:
+                return None, 'retail_price must be 0 or more'
+        received = _date(body.get('received_date'))
+        if received is None or not MANUAL_MIN_DATE <= received <= today:
+            return None, f'received_date must be between {MANUAL_MIN_DATE.isoformat()} and today'
+        return {'upc': upc, 'alu': alu, 'description': description,
+                'vendor_code': vendor_code, 'brand': brands[vendor_code],
+                'department': department, 'season': season, 'qty': int(qty),
+                'unit_cost': cost, 'retail_price': retail, 'received_date': received}, None
+
+    def _manual_input(self, body: Any, today: Optional[date]) -> tuple:
+        """Oracle's pick lists, then `_clean_manual` → (fields, error result)."""
+        ora = get_oracle_connection()
+        if ora is None:
+            return None, {'success': False, 'code': 'SERVER_ERROR', 'error': 'Oracle unavailable'}
+        try:
+            lists = self._manual_lists(ora.cursor())
+        except Exception:
+            logger.exception('tracking_system manual item Oracle read failed')
+            return None, {'success': False, 'code': 'SERVER_ERROR', 'error': 'Save failed'}
+        finally:
+            ora.close()
+        fields, error = self._clean_manual(body, lists, today or date.today())
+        if error:
+            return None, {'success': False, 'code': 'INVALID_INPUT', 'error': error}
+        return fields, None
+
+    _MANUAL_COLS = ('id', 'upc', 'alu', 'description', 'vendor_code', 'brand', 'department',
+                    'season', 'qty', 'unit_cost', 'retail_price', 'vat_perc', 'received_date',
+                    'updated_at')
+    _MANUAL_WRITE = ('upc', 'alu', 'description', 'vendor_code', 'brand', 'department', 'season',
+                     'qty', 'unit_cost', 'retail_price', 'received_date')
+    _SOLD = ('(SELECT COALESCE(SUM(l.qty), 0) FROM tracking_offbook_lines l '
+             'WHERE l.item_id = m.id) AS sold_qty')
+
+    def _manual_row(self, row: Dict[str, Any]) -> Dict[str, Any]:
+        r = self._serialise(row)
+        r['code'] = manual_code(r['id'])
+        r['sold_qty'] = int(row.get('sold_qty') or 0)
+        # Nothing of it is in Oracle, so its whole cost is tracking cost.
+        r['tracking_cost'] = round(r['unit_cost'] * r['qty'], 2)
+        return r
+
+    def _manual_select(self, where: str = '') -> str:
+        return (f'SELECT {", ".join("m." + c for c in self._MANUAL_COLS)}, {self._SOLD} '
+                f'FROM tracking_manual_items m {where}')
+
+    def list_manual(self) -> Dict[str, Any]:
+        conn = get_postgres_connection()
+        if conn is None:
+            return {'success': False, 'code': 'SERVER_ERROR', 'error': 'Database unavailable'}
+        try:
+            with conn.cursor() as cur:
+                cur.execute(self._manual_select('ORDER BY m.received_date DESC, m.id DESC'))
+                cols = self._MANUAL_COLS + ('sold_qty',)
+                rows = [self._manual_row(dict(zip(cols, r))) for r in cur.fetchall()]
+            return {'success': True, 'rows': rows}
+        except Exception:
+            logger.exception('tracking_system list_manual failed')
+            return {'success': False, 'code': 'SERVER_ERROR', 'error': 'Load failed'}
+        finally:
+            conn.close()
+
+    def create_manual(self, user_sid: int, body: Any,
+                      today: Optional[date] = None) -> Dict[str, Any]:
+        """Body: {description, vendor_code, department, season, qty, unit_cost,
+        received_date, upc?, alu?, retail_price?}. The brand name is Retail
+        Pro's, looked up from the vendor code."""
+        fields, error = self._manual_input(body, today)
+        if error:
+            return error
+        conn = get_postgres_connection()
+        if conn is None:
+            return {'success': False, 'code': 'SERVER_ERROR', 'error': 'Database unavailable'}
+        cols = self._MANUAL_WRITE + ('vat_perc', 'created_by', 'updated_by')
+        try:
+            with conn.cursor() as cur:
+                cur.execute(f'INSERT INTO tracking_manual_items ({", ".join(cols)}) '
+                            f'VALUES ({", ".join(["%s"] * len(cols))}) RETURNING id',
+                            [fields[c] for c in self._MANUAL_WRITE]
+                            + [DEFAULT_VAT_PERC, user_sid, user_sid])
+                new_id = cur.fetchone()[0]
+            conn.commit()
+            return {'success': True, 'id': int(new_id), 'code': manual_code(new_id)}
+        except Exception:
+            conn.rollback()
+            logger.exception('tracking_system create_manual failed')
+            return {'success': False, 'code': 'SERVER_ERROR', 'error': 'Save failed'}
+        finally:
+            conn.close()
+
+    def update_manual(self, user_sid: int, item_id: int, body: Any,
+                      today: Optional[date] = None) -> Dict[str, Any]:
+        """Same body as `create_manual`. Once sold, qty may not drop below the
+        units sold, nor the received date move past the first sale."""
+        fields, error = self._manual_input(body, today)
+        if error:
+            return error
+        conn = get_postgres_connection()
+        if conn is None:
+            return {'success': False, 'code': 'SERVER_ERROR', 'error': 'Database unavailable'}
+        try:
+            with conn.cursor() as cur:
+                cur.execute('SELECT id FROM tracking_manual_items WHERE id = %s FOR UPDATE',
+                            (item_id,))
+                if cur.fetchone() is None:
+                    conn.rollback()
+                    return {'success': False, 'code': 'NOT_FOUND', 'error': 'Item not found'}
+                cur.execute('SELECT COALESCE(SUM(l.qty), 0), MIN(b.sale_date) '
+                            'FROM tracking_offbook_lines l '
+                            'JOIN tracking_offbook_bills b ON b.id = l.bill_id '
+                            'WHERE l.item_id = %s', (item_id,))
+                sold, first_sale = cur.fetchone()
+                if fields['qty'] < int(sold or 0):
+                    conn.rollback()
+                    return {'success': False, 'code': 'INVALID_INPUT',
+                            'error': f'{int(sold)} units are already sold'}
+                if first_sale is not None and fields['received_date'] > first_sale:
+                    conn.rollback()
+                    return {'success': False, 'code': 'INVALID_INPUT',
+                            'error': f'It was first sold on {first_sale.isoformat()}'}
+                sets = ', '.join(f'{c} = %s' for c in self._MANUAL_WRITE)
+                cur.execute(f'UPDATE tracking_manual_items SET {sets}, updated_by = %s, '
+                            f'updated_at = NOW() WHERE id = %s',
+                            [fields[c] for c in self._MANUAL_WRITE] + [user_sid, item_id])
+            conn.commit()
+            return {'success': True, 'id': item_id, 'code': manual_code(item_id)}
+        except Exception:
+            conn.rollback()
+            logger.exception('tracking_system update_manual failed')
+            return {'success': False, 'code': 'SERVER_ERROR', 'error': 'Save failed'}
+        finally:
+            conn.close()
+
+    def delete_manual(self, item_id: int) -> Dict[str, Any]:
+        """Refused once the item has been sold: delete its sales first."""
+        conn = get_postgres_connection()
+        if conn is None:
+            return {'success': False, 'code': 'SERVER_ERROR', 'error': 'Database unavailable'}
+        try:
+            with conn.cursor() as cur:
+                cur.execute('SELECT 1 FROM tracking_offbook_lines WHERE item_id = %s LIMIT 1',
+                            (item_id,))
+                if cur.fetchone() is not None:
+                    conn.rollback()
+                    return {'success': False, 'code': 'IN_USE',
+                            'error': 'This item has off-book sales. Delete them first.'}
+                cur.execute('DELETE FROM tracking_manual_items WHERE id = %s', (item_id,))
+                found = cur.rowcount > 0
+            conn.commit()
+            if not found:
+                return {'success': False, 'code': 'NOT_FOUND', 'error': 'Row not found'}
+            return {'success': True}
+        except Exception:
+            conn.rollback()
+            logger.exception('tracking_system delete_manual failed')
+            return {'success': False, 'code': 'SERVER_ERROR', 'error': 'Delete failed'}
+        finally:
+            conn.close()
+
+    def search_offbook(self, q: Optional[str]) -> Dict[str, Any]:
+        """Items not in Retail Pro to sell: 'NRP-12' or a bare 12 is the item
+        code; any text also matches UPC, ALU, description or brand. Only items
+        with units left come back."""
+        q = self._clean_query(q)
+        if q is None:
+            return {'success': False, 'code': 'INVALID_INPUT',
+                    'error': f'Search needs {SEARCH_MIN_LEN}-{SEARCH_MAX_LEN} characters'}
+        m = _MANUAL_CODE_RE.match(q)
+        like = '%' + q.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_') + '%'
+        conn = get_postgres_connection()
+        if conn is None:
+            return {'success': False, 'code': 'SERVER_ERROR', 'error': 'Database unavailable'}
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    f'SELECT * FROM ({self._manual_select()}) x '
+                    'WHERE x.sold_qty < x.qty AND (x.id = %s OR x.upc ILIKE %s OR x.alu ILIKE %s '
+                    'OR x.description ILIKE %s OR x.brand ILIKE %s) '
+                    'ORDER BY (x.id = %s) DESC, x.received_date DESC, x.id DESC LIMIT %s',
+                    [int(m.group(1)) if m else None, like, like, like, like,
+                     int(m.group(1)) if m else None, ITEM_SEARCH_LIMIT])
+                cols = self._MANUAL_COLS + ('sold_qty',)
+                items = [self._manual_row(dict(zip(cols, r))) for r in cur.fetchall()]
+            return {'success': True, 'items': items,
+                    'truncated': len(items) >= ITEM_SEARCH_LIMIT}
+        except Exception:
+            logger.exception('tracking_system search_offbook failed')
+            return {'success': False, 'code': 'SERVER_ERROR', 'error': 'Search failed'}
+        finally:
+            conn.close()
+
+    def create_offbook_bill(self, user_sid: int, body: Any,
+                            today: Optional[date] = None) -> Dict[str, Any]:
+        """Body: {store, employee_sid, sale_date?, lines: [{item_id, qty,
+        entered_revenue}]}. One bill, numbered by the system ('OFF-5'). The
+        store and salesperson are checked against Oracle, as for a converted
+        sale. `sale_date` defaults to today, and may not be before any of its
+        items was received. Revenue is what was received, no VAT. All or
+        nothing; units are checked against what is left under a row lock, so
+        two people cannot sell the last unit twice."""
+        today = today or date.today()
+        body = body if isinstance(body, dict) else {}
+        lines = body.get('lines')
+        if not isinstance(lines, list) or not lines or len(lines) > MAX_BILL_LINES:
+            return {'success': False, 'code': 'INVALID_INPUT',
+                    'error': f'Send 1-{MAX_BILL_LINES} lines'}
+        store = body.get('store').strip().upper() if isinstance(body.get('store'), str) else None
+        emp = _sid(body.get('employee_sid'))
+        raw_date = body.get('sale_date')
+        sale_date = today if raw_date in (None, '') else _date(raw_date)
+        if sale_date is None or not MANUAL_MIN_DATE <= sale_date <= today:
+            return {'success': False, 'code': 'INVALID_INPUT',
+                    'error': f'sale_date must be between {MANUAL_MIN_DATE.isoformat()} and today'}
+
+        errors, wanted = [], []
+        seen: Dict[int, int] = {}
+        for i, ln in enumerate(lines):
+            ln = ln if isinstance(ln, dict) else {}
+            item_id, qty, rev = _sid(ln.get('item_id')), _number(ln.get('qty')), _number(ln.get('entered_revenue'))
+            if item_id is None:
+                errors.append({'index': i, 'error': 'item_id is required'}); continue
+            if qty is None or qty != qty.to_integral_value() or not 0 < qty <= MAX_MANUAL_QTY:
+                errors.append({'index': i, 'error': 'qty must be a whole number, 1 or more'}); continue
+            if rev is None or rev < 0:
+                errors.append({'index': i, 'error': 'entered_revenue must be 0 or more'}); continue
+            if item_id in seen:
+                errors.append({'index': i, 'error': f'Same item as row {seen[item_id] + 1}'}); continue
+            seen[item_id] = i
+            wanted.append((i, item_id, int(qty), rev))
+        if errors:
+            return {'success': False, 'code': 'INVALID_INPUT', 'error': 'Some rows were rejected',
+                    'errors': errors}
+
+        ora = get_oracle_connection()
+        if ora is None:
+            return {'success': False, 'code': 'SERVER_ERROR', 'error': 'Oracle unavailable'}
+        try:
+            cur = ora.cursor()
+            cur.execute(TrackingQueries.STORES)
+            stores = {r[0] for r in cur.fetchall()}
+            cur.execute(TrackingQueries.EMPLOYEES)
+            employees = {int(r['employee_sid']): r for r in _rows(cur)}
+        except Exception:
+            logger.exception('tracking_system create_offbook_bill Oracle read failed')
+            return {'success': False, 'code': 'SERVER_ERROR', 'error': 'Save failed'}
+        finally:
+            ora.close()
+        if store not in stores:
+            return {'success': False, 'code': 'INVALID_INPUT', 'error': 'Pick a store'}
+        if emp is None or emp not in employees:
+            return {'success': False, 'code': 'INVALID_INPUT', 'error': 'Pick an active salesperson'}
+        e = employees[emp]
+
+        conn = get_postgres_connection()
+        if conn is None:
+            return {'success': False, 'code': 'SERVER_ERROR', 'error': 'Database unavailable'}
+        try:
+            with conn.cursor() as cur:
+                ids = sorted(seen)
+                # Lock in id order, so two saves wait on each other, never deadlock.
+                cur.execute('SELECT id, qty, received_date FROM tracking_manual_items '
+                            'WHERE id = ANY(%s) ORDER BY id FOR UPDATE', (ids,))
+                items = {int(r[0]): (int(r[1]), r[2]) for r in cur.fetchall()}
+                cur.execute('SELECT item_id, SUM(qty) FROM tracking_offbook_lines '
+                            'WHERE item_id = ANY(%s) GROUP BY item_id', (ids,))
+                sold = {int(r[0]): int(r[1]) for r in cur.fetchall()}
+                for i, item_id, qty, _ in wanted:
+                    if item_id not in items:
+                        errors.append({'index': i, 'error': 'Item not found'}); continue
+                    have, received = items[item_id]
+                    left = have - sold.get(item_id, 0)
+                    if qty > left:
+                        errors.append({'index': i, 'error': f'Only {left} left of {manual_code(item_id)}'})
+                        continue
+                    if sale_date < received:
+                        errors.append({'index': i, 'error':
+                                       f'{manual_code(item_id)} was received on {received.isoformat()}'})
+                if errors:
+                    conn.rollback()
+                    return {'success': False, 'code': 'INVALID_INPUT',
+                            'error': 'Some rows were rejected', 'errors': errors}
+                cur.execute('INSERT INTO tracking_offbook_bills (sale_date, store, employee_sid, '
+                            'employee_username, employee_name, created_by) '
+                            'VALUES (%s, %s, %s, %s, %s, %s) RETURNING id',
+                            (sale_date, store, emp, e['username'], e['name'], user_sid))
+                bill_id = cur.fetchone()[0]
+                for _, item_id, qty, rev in wanted:
+                    cur.execute('INSERT INTO tracking_offbook_lines (bill_id, item_id, qty, '
+                                'entered_revenue, created_by) VALUES (%s, %s, %s, %s, %s)',
+                                (bill_id, item_id, qty, rev, user_sid))
+            conn.commit()
+            return {'success': True, 'bill_id': int(bill_id), 'bill': offbook_bill(bill_id),
+                    'lines': len(wanted)}
+        except Exception:
+            conn.rollback()
+            logger.exception('tracking_system create_offbook_bill failed')
+            return {'success': False, 'code': 'SERVER_ERROR', 'error': 'Save failed'}
+        finally:
+            conn.close()
+
+    _OFFBOOK_COLS = ('id', 'bill_id', 'sale_date', 'store', 'employee_sid', 'employee_username',
+                     'employee_name', 'item_id', 'upc', 'alu', 'description', 'brand',
+                     'department', 'season', 'qty', 'entered_revenue', 'retail_price', 'vat_perc',
+                     'created_at')
+
+    def list_offbook(self) -> Dict[str, Any]:
+        """Every off-book sale line, newest bill first. `retail_ex_vat` is the
+        line's tag value ex VAT, None when the item has no tag price."""
+        conn = get_postgres_connection()
+        if conn is None:
+            return {'success': False, 'code': 'SERVER_ERROR', 'error': 'Database unavailable'}
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    'SELECT l.id, b.id, b.sale_date, b.store, b.employee_sid, b.employee_username, '
+                    'b.employee_name, i.id, i.upc, i.alu, i.description, i.brand, i.department, '
+                    'i.season, l.qty, l.entered_revenue, i.retail_price, i.vat_perc, l.created_at '
+                    'FROM tracking_offbook_lines l '
+                    'JOIN tracking_offbook_bills b ON b.id = l.bill_id '
+                    'JOIN tracking_manual_items i ON i.id = l.item_id '
+                    'ORDER BY b.sale_date DESC, b.id DESC, l.id')
+                rows = []
+                for r in cur.fetchall():
+                    row = dict(zip(self._OFFBOOK_COLS, r))
+                    unit = self._unit_ex_vat(row.pop('retail_price'), row.pop('vat_perc'))
+                    out = self._serialise(row)
+                    out['bill'] = offbook_bill(row['bill_id'])
+                    out['code'] = manual_code(row['item_id'])
+                    out['retail_ex_vat'] = None if unit is None else round(unit * int(row['qty']), 2)
+                    rows.append(out)
+            return {'success': True, 'rows': rows}
+        except Exception:
+            logger.exception('tracking_system list_offbook failed')
+            return {'success': False, 'code': 'SERVER_ERROR', 'error': 'Load failed'}
+        finally:
+            conn.close()
+
+    def delete_offbook_line(self, line_id: int) -> Dict[str, Any]:
+        """Delete one line; a bill left with none goes too (its number is not reused)."""
+        conn = get_postgres_connection()
+        if conn is None:
+            return {'success': False, 'code': 'SERVER_ERROR', 'error': 'Database unavailable'}
+        try:
+            with conn.cursor() as cur:
+                cur.execute('DELETE FROM tracking_offbook_lines WHERE id = %s RETURNING bill_id',
+                            (line_id,))
+                hit = cur.fetchone()
+                if hit is None:
+                    conn.rollback()
+                    return {'success': False, 'code': 'NOT_FOUND', 'error': 'Row not found'}
+                cur.execute('DELETE FROM tracking_offbook_bills b WHERE b.id = %s AND NOT EXISTS '
+                            '(SELECT 1 FROM tracking_offbook_lines l WHERE l.bill_id = b.id)',
+                            (hit[0],))
+            conn.commit()
+            return {'success': True}
+        except Exception:
+            conn.rollback()
+            logger.exception('tracking_system delete_offbook_line failed')
             return {'success': False, 'code': 'SERVER_ERROR', 'error': 'Delete failed'}
         finally:
             conn.close()

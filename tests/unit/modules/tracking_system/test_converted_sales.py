@@ -314,14 +314,15 @@ class TestFeeds:
            Decimal('1'), Decimal('365740740.74'), Decimal('300000000'))
 
     def test_commission_reads_the_period_only(self, svc):
-        pg, cur = _pg(fetchall=[self.ROW])
+        pg, cur = _pg()
+        cur.fetchall.side_effect = [[self.ROW], []]   # converted, then off-book
         with patch(PG, return_value=pg):
             r = svc.converted_sales(date(2026, 12, 1), date(2026, 12, 31))
         assert r == [{'source': 'slip', 'line_id': BIG, 'bill': 'SLIP-RWR-2494',
                       'sale_date': '2026-12-10', 'store': 'RHN', 'employee_sid': EMP,
                       'employee_username': 'SALES_TWO', 'item_sid': BIG + 2, 'qty': 1.0,
                       'retail_ex_vat': 365740740.74, 'entered_revenue': 300000000.0}]
-        sql, binds = cur.execute.call_args.args
+        sql, binds = cur.execute.call_args_list[0].args
         assert 'FROM tracking_converted_sales WHERE sale_date BETWEEN %s AND %s' in sql
         assert binds == [date(2026, 12, 1), date(2026, 12, 31)]
 

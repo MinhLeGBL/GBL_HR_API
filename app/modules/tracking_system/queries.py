@@ -312,3 +312,27 @@ class TrackingQueries:
         WHERE e.active = 1 AND e.user_name IS NOT NULL
         ORDER BY st.store_code, NVL(e.full_name, e.empl_name)
     """
+
+    # ---- Items not in Retail Pro (1.3.0): the pick lists their product
+    # fields come from, so a report groups one beside Oracle's items. Brand is
+    # the vendor (custom reports group by VEND_NAME, commission by VEND_CODE),
+    # department the raw DCS code (WRTW, COSM...), season UDF5_STRING. Only
+    # vendors that carry an item, so a dead vendor row is not offered.
+    BRANDS = """
+        SELECT v.vend_code AS vendor_code, v.vend_name AS brand
+        FROM rps.vendor v
+        WHERE v.vend_code IS NOT NULL AND v.vend_name IS NOT NULL
+          AND EXISTS (SELECT 1 FROM rps.invn_sbs_item i WHERE i.vend_sid = v.sid)
+        ORDER BY v.vend_name
+    """
+
+    DEPARTMENTS = """
+        SELECT DISTINCT d_long_name FROM rps.dcs
+        WHERE d_long_name IS NOT NULL
+        ORDER BY d_long_name
+    """
+
+    SEASONS = """
+        SELECT DISTINCT udf5_string FROM rps.invn_sbs_item
+        WHERE udf5_string IS NOT NULL
+    """

@@ -182,3 +182,54 @@ class TestConvertedRoutes:
         svc.convert_options.assert_called_once_with()
         svc.import_converted.assert_called_once_with(7, [1])
         svc.delete.assert_called_once_with('converted', 9)
+
+
+class TestNotInRetailProRoutes:
+
+    def test_wiring(self, client, auth):
+        UH = {**H, 'X-Unlock-Token': 'u'}
+        base = '/api/v1/tracking-system'
+        with patch(SERVICE) as svc:
+            svc.verify_unlock.return_value = True
+            for name in ('list_manual', 'manual_options', 'create_manual', 'update_manual',
+                         'delete_manual', 'list_offbook', 'search_offbook',
+                         'create_offbook_bill', 'delete_offbook_line'):
+                getattr(svc, name).return_value = {'success': True}
+            assert client.get(f'{base}/in/manual', headers=UH).status_code == 200
+            client.get(f'{base}/in/manual/options', headers=UH)
+            client.post(f'{base}/in/manual', json={'description': 'X'}, headers=UH)
+            client.put(f'{base}/in/manual/12', json={'description': 'Y'}, headers=UH)
+            client.delete(f'{base}/in/manual/12', headers=UH)
+            client.get(f'{base}/out/offbook', headers=UH)
+            client.get(f'{base}/out/offbook/search?q=NRP-12', headers=UH)
+            client.post(f'{base}/out/offbook', json={'lines': [1]}, headers=UH)
+            client.delete(f'{base}/out/offbook/4', headers=UH)
+        svc.list_manual.assert_called_once_with()
+        svc.manual_options.assert_called_once_with()
+        svc.create_manual.assert_called_once_with(7, {'description': 'X'})
+        svc.update_manual.assert_called_once_with(7, 12, {'description': 'Y'})
+        svc.delete_manual.assert_called_once_with(12)
+        svc.list_offbook.assert_called_once_with()
+        svc.search_offbook.assert_called_once_with('NRP-12')
+        svc.create_offbook_bill.assert_called_once_with(7, {'lines': [1]})
+        svc.delete_offbook_line.assert_called_once_with(4)
+
+    def test_a_sold_item_cannot_be_deleted_409(self, client, auth):
+        with patch(SERVICE) as svc:
+            svc.verify_unlock.return_value = True
+            svc.delete_manual.return_value = {'success': False, 'code': 'IN_USE', 'error': 'x'}
+            r = client.delete('/api/v1/tracking-system/in/manual/12',
+                              headers={**H, 'X-Unlock-Token': 'u'})
+        assert r.status_code == 409
+
+    @pytest.mark.parametrize('method,path', [
+        ('get', '/in/manual'), ('get', '/in/manual/options'), ('post', '/in/manual'),
+        ('put', '/in/manual/1'), ('delete', '/in/manual/1'), ('get', '/out/offbook'),
+        ('get', '/out/offbook/search?q=ab'), ('post', '/out/offbook'),
+        ('delete', '/out/offbook/1'),
+    ])
+    def test_locked_without_an_unlock(self, client, auth, method, path):
+        with patch(SERVICE) as svc:
+            svc.verify_unlock.return_value = False
+            r = getattr(client, method)(f'/api/v1/tracking-system{path}', headers=H)
+        assert r.status_code == 403

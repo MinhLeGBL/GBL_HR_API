@@ -3,6 +3,23 @@
 All notable changes to this module. Versioning per
 [CLAUDE.md → Branch & Version Conventions](../../../CLAUDE.md).
 
+## [0.11.0] — 2026-12-29
+
+### Added — items not in Retail Pro in the reconciliation
+
+tracking_system 1.3.0 records items bought outside Retail Pro and their
+off-book sales. In a reconciled query only:
+
+- **Imports** adds each item received in the period: receiving = its code
+  (`NRP-12`), store HQ, cost = unit cost × qty.
+- **Sales** adds its off-book sales like converted sales, bill `OFF-5`.
+- **Sell-through** counts the item as received and its off-book sales as sold
+  against it.
+- Its product is the user's pick from Retail Pro's lists (`_manual_product`):
+  brand = vendor name, the DCS code split into gender + department as the SQL
+  splits it; no category or size, so both are the unknown bucket. Every filter
+  is applied in Python, since the SQL never saw these rows.
+
 ## [0.10.0] — 2026-12-29
 
 ### Added — converted sales in the reconciliation

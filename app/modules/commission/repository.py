@@ -190,7 +190,8 @@ class CommissionRepository:
         keys, SIDs as strings, the same as the Oracle rows before the DataFrame).
 
         A return-to-supplier or hold-store transfer line the user marked as
-        really sold, in the tracking
+        really sold, or an off-book sale of an item not in Retail Pro (bill
+        'OFF-5', its vendor and department as the user picked them), in the tracking
         system's restricted Out tab. Credited to the store and salesperson the
         user picked, on the sale date they set. Revenue is what was actually
         received and has no VAT, so it is `revenue_before_vat`; with-VAT is
@@ -213,8 +214,10 @@ class CommissionRepository:
                 logger.error('commission: converted sales unavailable')
             return []
         try:
+            # An off-book sale of an item not in Retail Pro (tracking 1.3.0)
+            # carries its product; there is no Oracle item to read.
             items = self._by_sid(self.queries.CONVERTED_SALE_ITEMS, 'item_sids',
-                                 {s['item_sid'] for s in sales})
+                                 {s['item_sid'] for s in sales if not s.get('product')})
             emps = self._by_sid(self.queries.CONVERTED_SALE_EMPLOYEES, 'employee_sids',
                                 {s['employee_sid'] for s in sales})
         except Exception:
@@ -223,7 +226,12 @@ class CommissionRepository:
 
         rows = []
         for s in sales:
-            item = items.get(s['item_sid'], {})
+            if s.get('product'):
+                p = s['product']
+                item = {'VENDOR_CODE': p.get('vendor_code'), 'CATEGORY': None,
+                        'DEPARTMENT': p.get('department'), 'UPC': p.get('upc')}
+            else:
+                item = items.get(s['item_sid'], {})
             vendor = item.get('VENDOR_CODE')
             qty = s['qty']
             revenue = s['entered_revenue']
