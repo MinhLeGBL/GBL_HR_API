@@ -178,10 +178,14 @@ CONVERT_SOURCES = ('rtv', 'slip')
 # 1.3.0: an item that does not exist in Retail Pro, bought and sold off the
 # books (user, 2026-12-29). Recorded on the In tab with product fields picked
 # from Retail Pro's own lists; sold on the Out tab on a bill the system
-# numbers. Item code 'NRP-12', bill 'OFF-5': both are the row id, so they are
-# unique and never reused. Neither prefix can be a store code (those are
-# three letters), so a label cannot be mistaken for a Retail Pro bill.
-MANUAL_ITEM_PREFIX = 'NRP'
+# numbers. Both labels come from the row id, so they are unique and never
+# reused. The item's UPC is generated, 'M000012' (user, 2026-12-30): Retail
+# Pro's INVN_SBS_ITEM.UPC is NUMBER(18,0), so a UPC with a letter in it can
+# never be a Retail Pro one, and it is the item's code everywhere (reports'
+# item_sid included). The bill is 'OFF-5'; no store code is OFF, so it cannot
+# be mistaken for a Retail Pro bill.
+MANUAL_UPC_PREFIX = 'M'
+MANUAL_UPC_DIGITS = 6
 OFFBOOK_BILL_PREFIX = 'OFF'
 # Where the items count as received in a reconciled Imports report: 1,070 of
 # Retail Pro's 1,081 posted receipts are at HQ.
@@ -193,11 +197,14 @@ DEFAULT_VAT_PERC = Decimal('8')
 MAX_MANUAL_QTY = 100000
 MAX_BILL_LINES = 100
 _SEASON_RE = re.compile(r'^[A-Z]{2}\d{2}$')
-_MANUAL_CODE_RE = re.compile(rf'^(?:{MANUAL_ITEM_PREFIX}\s*-?\s*)?(\d{{1,9}})$', re.IGNORECASE)
+# 'M000012', 'm12' or a bare 12 all name item 12 in an off-book search.
+_MANUAL_UPC_RE = re.compile(rf'^{MANUAL_UPC_PREFIX}?\s*(\d{{1,9}})$', re.IGNORECASE)
 
 
-def manual_code(item_id: Any) -> str:
-    return f'{MANUAL_ITEM_PREFIX}-{int(item_id)}'
+def manual_upc(item_id: Any) -> str:
+    """The generated UPC of an item not in Retail Pro: 'M' + its id, 6 digits
+    at least ('M000012'; id 1234567 is 'M1234567')."""
+    return f'{MANUAL_UPC_PREFIX}{int(item_id):0{MANUAL_UPC_DIGITS}d}'
 
 
 def offbook_bill(bill_id: Any) -> str:
@@ -407,7 +414,7 @@ class TrackingSystemService:
                 cur.execute('''
                     CREATE TABLE IF NOT EXISTS tracking_manual_items (
                         id                BIGSERIAL PRIMARY KEY,
-                        upc               VARCHAR(50),
+                        upc               VARCHAR(50) NOT NULL UNIQUE,
                         alu               VARCHAR(100),
                         description       TEXT NOT NULL,
                         vendor_code       VARCHAR(20) NOT NULL,
@@ -716,7 +723,7 @@ class TrackingSystemService:
                 'store': store,
                 'employee_sid': int(emp_sid),
                 'employee_username': emp_user,
-                'item_sid': manual_code(item_id),
+                'item_sid': manual_upc(item_id),
                 'qty': float(qty),
                 'retail_ex_vat': float(revenue) if unit is None else round(unit * int(qty), 2),
                 'entered_revenue': float(revenue),
@@ -727,7 +734,7 @@ class TrackingSystemService:
     @classmethod
     def _manual_receipts(cls, cur) -> List[Dict[str, Any]]:
         """Items not in Retail Pro as receipts, for a reconciled Imports and
-        sell-through: {item_sid 'NRP-12', receiving 'NRP-12', received_date,
+        sell-through: {item_sid 'M000012', receiving 'M000012', received_date,
         store, qty, unit_cost, product}. Off-book sales of an item carry the
         same `item_sid`, so sell-through matches them to it."""
         cur.execute('SELECT id, received_date, qty, unit_cost, '
@@ -735,7 +742,7 @@ class TrackingSystemService:
                     ' FROM tracking_manual_items ORDER BY received_date, id')
         out = []
         for r in cur.fetchall():
-            code = manual_code(r[0])
+            code = manual_upc(r[0])
             out.append({
                 'item_sid': code,
                 'receiving': code,
@@ -759,8 +766,9 @@ class TrackingSystemService:
         `entered_revenue` is the revenue actually received, with no VAT
         (unofficial, the Out tab's rule). Off-book sales of items not in
         Retail Pro come in the same list, with `source` 'offbook', bill
-        'OFF-5', `item_sid` the item code 'NRP-12' (a string: there is no
-        Oracle item) and a `product` dict to use in place of an Oracle read:
+        'OFF-5', `item_sid` the item's generated UPC 'M000012' (no Retail Pro
+        item sid can contain a letter) and a `product` dict to use in place
+        of an Oracle read:
 
             {upc, alu, description, brand, vendor_code, department (DCS code),
              season}
@@ -1445,7 +1453,6 @@ class TrackingSystemService:
             return None, 'Send an item'
         try:
             description = self._text(body.get('description'), 255)
-            upc = self._text(body.get('upc'), 50)
             alu = self._text(body.get('alu'), 100)
         except ValueError:
             return None, 'Text too long'
@@ -1476,7 +1483,7 @@ class TrackingSystemService:
         received = _date(body.get('received_date'))
         if received is None or not MANUAL_MIN_DATE <= received <= today:
             return None, f'received_date must be between {MANUAL_MIN_DATE.isoformat()} and today'
-        return {'upc': upc, 'alu': alu, 'description': description,
+        return {'alu': alu, 'description': description,
                 'vendor_code': vendor_code, 'brand': brands[vendor_code],
                 'department': department, 'season': season, 'qty': int(qty),
                 'unit_cost': cost, 'retail_price': retail, 'received_date': received}, None
@@ -1501,14 +1508,14 @@ class TrackingSystemService:
     _MANUAL_COLS = ('id', 'upc', 'alu', 'description', 'vendor_code', 'brand', 'department',
                     'season', 'qty', 'unit_cost', 'retail_price', 'vat_perc', 'received_date',
                     'updated_at')
-    _MANUAL_WRITE = ('upc', 'alu', 'description', 'vendor_code', 'brand', 'department', 'season',
+    # Not the UPC: the system generates it on create and it never changes.
+    _MANUAL_WRITE = ('alu', 'description', 'vendor_code', 'brand', 'department', 'season',
                      'qty', 'unit_cost', 'retail_price', 'received_date')
     _SOLD = ('(SELECT COALESCE(SUM(l.qty), 0) FROM tracking_offbook_lines l '
              'WHERE l.item_id = m.id) AS sold_qty')
 
     def _manual_row(self, row: Dict[str, Any]) -> Dict[str, Any]:
         r = self._serialise(row)
-        r['code'] = manual_code(r['id'])
         r['sold_qty'] = int(row.get('sold_qty') or 0)
         # Nothing of it is in Oracle, so its whole cost is tracking cost.
         r['tracking_cost'] = round(r['unit_cost'] * r['qty'], 2)
@@ -1537,24 +1544,28 @@ class TrackingSystemService:
     def create_manual(self, user_sid: int, body: Any,
                       today: Optional[date] = None) -> Dict[str, Any]:
         """Body: {description, vendor_code, department, season, qty, unit_cost,
-        received_date, upc?, alu?, retail_price?}. The brand name is Retail
-        Pro's, looked up from the vendor code."""
+        received_date, alu?, retail_price?}. The brand name is Retail Pro's,
+        looked up from the vendor code. The UPC is generated from the new id
+        ('M000012'); a `upc` in the body is ignored."""
         fields, error = self._manual_input(body, today)
         if error:
             return error
         conn = get_postgres_connection()
         if conn is None:
             return {'success': False, 'code': 'SERVER_ERROR', 'error': 'Database unavailable'}
-        cols = self._MANUAL_WRITE + ('vat_perc', 'created_by', 'updated_by')
+        cols = ('id', 'upc') + self._MANUAL_WRITE + ('vat_perc', 'created_by', 'updated_by')
         try:
             with conn.cursor() as cur:
+                # The id first, so the UPC made from it goes in with the row.
+                cur.execute("SELECT nextval(pg_get_serial_sequence('tracking_manual_items', 'id'))")
+                new_id = int(cur.fetchone()[0])
+                upc = manual_upc(new_id)
                 cur.execute(f'INSERT INTO tracking_manual_items ({", ".join(cols)}) '
-                            f'VALUES ({", ".join(["%s"] * len(cols))}) RETURNING id',
-                            [fields[c] for c in self._MANUAL_WRITE]
+                            f'VALUES ({", ".join(["%s"] * len(cols))})',
+                            [new_id, upc] + [fields[c] for c in self._MANUAL_WRITE]
                             + [DEFAULT_VAT_PERC, user_sid, user_sid])
-                new_id = cur.fetchone()[0]
             conn.commit()
-            return {'success': True, 'id': int(new_id), 'code': manual_code(new_id)}
+            return {'success': True, 'id': new_id, 'upc': upc}
         except Exception:
             conn.rollback()
             logger.exception('tracking_system create_manual failed')
@@ -1597,7 +1608,7 @@ class TrackingSystemService:
                             f'updated_at = NOW() WHERE id = %s',
                             [fields[c] for c in self._MANUAL_WRITE] + [user_sid, item_id])
             conn.commit()
-            return {'success': True, 'id': item_id, 'code': manual_code(item_id)}
+            return {'success': True, 'id': item_id, 'upc': manual_upc(item_id)}
         except Exception:
             conn.rollback()
             logger.exception('tracking_system update_manual failed')
@@ -1632,14 +1643,14 @@ class TrackingSystemService:
             conn.close()
 
     def search_offbook(self, q: Optional[str]) -> Dict[str, Any]:
-        """Items not in Retail Pro to sell: 'NRP-12' or a bare 12 is the item
-        code; any text also matches UPC, ALU, description or brand. Only items
-        with units left come back."""
+        """Items not in Retail Pro to sell: 'M000012', 'M12' or a bare 12 is
+        item 12; any text also matches UPC, ALU, description or brand. Only
+        items with units left come back."""
         q = self._clean_query(q)
         if q is None:
             return {'success': False, 'code': 'INVALID_INPUT',
                     'error': f'Search needs {SEARCH_MIN_LEN}-{SEARCH_MAX_LEN} characters'}
-        m = _MANUAL_CODE_RE.match(q)
+        m = _MANUAL_UPC_RE.match(q)
         like = '%' + q.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_') + '%'
         conn = get_postgres_connection()
         if conn is None:
@@ -1744,11 +1755,11 @@ class TrackingSystemService:
                     have, received = items[item_id]
                     left = have - sold.get(item_id, 0)
                     if qty > left:
-                        errors.append({'index': i, 'error': f'Only {left} left of {manual_code(item_id)}'})
+                        errors.append({'index': i, 'error': f'Only {left} left of {manual_upc(item_id)}'})
                         continue
                     if sale_date < received:
                         errors.append({'index': i, 'error':
-                                       f'{manual_code(item_id)} was received on {received.isoformat()}'})
+                                       f'{manual_upc(item_id)} was received on {received.isoformat()}'})
                 if errors:
                     conn.rollback()
                     return {'success': False, 'code': 'INVALID_INPUT',
@@ -1799,7 +1810,6 @@ class TrackingSystemService:
                     unit = self._unit_ex_vat(row.pop('retail_price'), row.pop('vat_perc'))
                     out = self._serialise(row)
                     out['bill'] = offbook_bill(row['bill_id'])
-                    out['code'] = manual_code(row['item_id'])
                     out['retail_ex_vat'] = None if unit is None else round(unit * int(row['qty']), 2)
                     rows.append(out)
             return {'success': True, 'rows': rows}

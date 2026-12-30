@@ -10,8 +10,8 @@ All notable changes to this module. Versioning per
 tracking_system 1.3.0 records items bought outside Retail Pro and their
 off-book sales. In a reconciled query only:
 
-- **Imports** adds each item received in the period: receiving = its code
-  (`NRP-12`), store HQ, cost = unit cost × qty.
+- **Imports** adds each item received in the period: receiving = its
+  generated UPC (`M000012`), store HQ, cost = unit cost × qty.
 - **Sales** adds its off-book sales like converted sales, bill `OFF-5`.
 - **Sell-through** counts the item as received and its off-book sales as sold
   against it.

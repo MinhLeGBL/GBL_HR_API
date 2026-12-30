@@ -16,14 +16,14 @@ PRODUCT = {'upc': None, 'alu': 'THE-FW26-COAT', 'description': 'WOOL COAT', 'bra
 
 
 def manual(**over):
-    return {'item_sid': 'NRP-12', 'receiving': 'NRP-12', 'received_date': '2026-12-05',
+    return {'item_sid': 'M000012', 'receiving': 'M000012', 'received_date': '2026-12-05',
             'store': 'HQ', 'qty': 3, 'unit_cost': 4_000_000.0, 'product': dict(PRODUCT), **over}
 
 
 def offbook(**over):
     return {'source': 'offbook', 'line_id': 7, 'bill': 'OFF-5', 'sale_date': '2026-12-10',
             'store': 'RWR', 'employee_sid': 9, 'employee_username': 'SALES_TWO',
-            'item_sid': 'NRP-12', 'qty': 2.0, 'retail_ex_vat': 18_518_518.52,
+            'item_sid': 'M000012', 'qty': 2.0, 'retail_ex_vat': 18_518_518.52,
             'entered_revenue': 15_000_000.0, 'product': dict(PRODUCT), **over}
 
 
@@ -62,7 +62,7 @@ class TestImports:
     def test_the_item_is_received_at_its_cost_on_its_date(self):
         (f,), _ = facts(query('imports', rec([manual()])))
         assert f['receivedUnits'] == 3 and f['receivedCost'] == 12_000_000.0
-        assert f['receiving'] == 'NRP-12' and f['store'] == 'HQ'
+        assert f['receiving'] == 'M000012' and f['store'] == 'HQ'
         assert f['line_date'] == '2026-12-05'
 
     def test_product_fields_group_beside_oracle_items(self):
@@ -122,4 +122,4 @@ class TestSellThrough:
         out, _ = facts(q, receipts=[receipt], sold=[{'item_sid': 11, 'sale_date': '2026-12-02',
                                                      'qty': 1}])
         by = {f['receiving']: f for f in out}
-        assert by['1990']['soldUnits'] == 1 and by['NRP-12']['soldUnits'] == 2
+        assert by['1990']['soldUnits'] == 1 and by['M000012']['soldUnits'] == 2

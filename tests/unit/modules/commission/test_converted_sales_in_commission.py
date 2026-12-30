@@ -75,7 +75,7 @@ class TestRows:
         """An item not in Retail Pro (tracking 1.3.0): vendor and department as
         the user picked them; there is no Oracle item to read."""
         offbook = {**CONVERTED, 'source': 'offbook', 'line_id': 7, 'bill': 'OFF-5',
-                   'item_sid': 'NRP-12', 'retail_ex_vat': 8_000_000.0,
+                   'item_sid': 'M000012', 'retail_ex_vat': 8_000_000.0,
                    'product': {'upc': None, 'alu': 'X-1', 'description': 'COAT', 'brand': 'THEORY',
                                'vendor_code': 'THE', 'department': 'WRTW', 'season': 'FW26'}}
         repo = _repo()

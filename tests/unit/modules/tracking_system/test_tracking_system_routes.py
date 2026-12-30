@@ -201,7 +201,7 @@ class TestNotInRetailProRoutes:
             client.put(f'{base}/in/manual/12', json={'description': 'Y'}, headers=UH)
             client.delete(f'{base}/in/manual/12', headers=UH)
             client.get(f'{base}/out/offbook', headers=UH)
-            client.get(f'{base}/out/offbook/search?q=NRP-12', headers=UH)
+            client.get(f'{base}/out/offbook/search?q=M000012', headers=UH)
             client.post(f'{base}/out/offbook', json={'lines': [1]}, headers=UH)
             client.delete(f'{base}/out/offbook/4', headers=UH)
         svc.list_manual.assert_called_once_with()
@@ -210,7 +210,7 @@ class TestNotInRetailProRoutes:
         svc.update_manual.assert_called_once_with(7, 12, {'description': 'Y'})
         svc.delete_manual.assert_called_once_with(12)
         svc.list_offbook.assert_called_once_with()
-        svc.search_offbook.assert_called_once_with('NRP-12')
+        svc.search_offbook.assert_called_once_with('M000012')
         svc.create_offbook_bill.assert_called_once_with(7, {'lines': [1]})
         svc.delete_offbook_line.assert_called_once_with(4)
 

@@ -624,7 +624,7 @@ def _manual_product(item_sid: Any, product: Dict[str, Any]) -> Dict[str, Any]:
 def _manual_receipt_rows(query: Dict[str, Any], manual: List[Dict[str, Any]]
                          ) -> List[Dict[str, Any]]:
     """Items not in Retail Pro received in the period, as RECEIPT_LINES rows:
-    receiving is the item code ('NRP-12'), cost the entered unit cost × qty.
+    receiving is the item's generated UPC ('M000012'), cost the entered unit cost × qty.
     The SQL never saw them, so ALL filters are applied here."""
     lo, hi = query['from'].isoformat(), query['to'].isoformat()
     rows = []

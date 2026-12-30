@@ -236,7 +236,7 @@ def list_offbook():
 @token_required
 @unlock_required
 def search_offbook():
-    """?q= 'NRP-12', a bare item number, or text in UPC / ALU / description / brand."""
+    """?q= the generated UPC 'M000012' ('M12', a bare 12), or text in UPC / ALU / description / brand."""
     return _reply(tracking_system_service.search_offbook(request.args.get('q')))
 
 
