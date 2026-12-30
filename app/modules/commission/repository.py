@@ -2,10 +2,17 @@
 Commission Repository for executing commission-related queries
 """
 import calendar
+import logging
+from datetime import date
 from typing import List, Dict, Any, Optional
 import pandas as pd
 from app.core.database.connection import get_oracle_connection, get_postgres_connection
 from app.modules.commission.queries import CommissionQueries
+
+logger = logging.getLogger(__name__)
+
+# Same list as ALL_SALES_DATA's `is_jewelry` CASE.
+JEWELRY_VENDOR_CODES = ('VHN', 'ROM', 'ATS', 'VIS', 'LUI', 'NAN', 'NAK', 'SPK', 'TED', 'BRT')
 
 
 # Expected columns from ALL_SALES_DATA query
@@ -149,6 +156,12 @@ class CommissionRepository:
                 if row.get(field) is not None:
                     row[field] = str(row[field])
 
+        # Converted sales (tracking 1.2.0): counted like any other sale
+        # for the salesperson the user picked, with no separate source (the
+        # user: "just show the total number and the coresponding commission").
+        results.extend(self.get_converted_sale_rows(
+            date(year, month, 1), date(year, month, last_day)))
+
         df = pd.DataFrame(results)
 
         if df.empty:
@@ -171,6 +184,94 @@ class CommissionRepository:
                 df.loc[cosm_hea_mask, 'store_code'] = None
 
         return df
+
+    def get_converted_sale_rows(self, date_from: date, date_to: date) -> List[Dict[str, Any]]:
+        """Converted sales in the period, as ALL_SALES_DATA rows (upper-case
+        keys, SIDs as strings, the same as the Oracle rows before the DataFrame).
+
+        A return-to-supplier or hold-store transfer line the user marked as
+        really sold, or an off-book sale of an item not in Retail Pro (bill
+        'OFF-5', its vendor and department as the user picked them), in the tracking
+        system's restricted Out tab. Credited to the store and salesperson the
+        user picked, on the sale date they set. Revenue is what was actually
+        received and has no VAT, so it is `revenue_before_vat`; with-VAT is
+        that × 1.1, the same flat 10% ALL_SALES_DATA uses (CR #20), so the two
+        columns relate as they do on an Oracle line. The discount rate is the
+        revenue against the line's retail value ex VAT, which puts it on the
+        FP / MD side the same way.
+
+        A failure here is logged and gives no rows: the commission page still
+        loads, without the converted sales.
+        """
+        try:
+            from app.modules.tracking_system.service import TrackingSystemService
+            sales = TrackingSystemService().converted_sales(date_from, date_to)
+        except Exception:
+            logger.exception('commission: converted sales unavailable')
+            return []
+        if not sales:
+            if sales is None:
+                logger.error('commission: converted sales unavailable')
+            return []
+        try:
+            # An off-book sale of an item not in Retail Pro (tracking 1.3.0)
+            # carries its product; there is no Oracle item to read.
+            items = self._by_sid(self.queries.CONVERTED_SALE_ITEMS, 'item_sids',
+                                 {s['item_sid'] for s in sales if not s.get('product')})
+            emps = self._by_sid(self.queries.CONVERTED_SALE_EMPLOYEES, 'employee_sids',
+                                {s['employee_sid'] for s in sales})
+        except Exception:
+            logger.exception('commission: Oracle read for converted sales failed')
+            return []
+
+        rows = []
+        for s in sales:
+            if s.get('product'):
+                p = s['product']
+                item = {'VENDOR_CODE': p.get('vendor_code'), 'CATEGORY': None,
+                        'DEPARTMENT': p.get('department'), 'UPC': p.get('upc')}
+            else:
+                item = items.get(s['item_sid'], {})
+            vendor = item.get('VENDOR_CODE')
+            qty = s['qty']
+            revenue = s['entered_revenue']
+            retail = s['retail_ex_vat']
+            discount = 0.0 if retail <= 0 else min(1.0, max(0.0, 1 - revenue / retail))
+            rows.append({
+                'SALE_ID': f"{s['source'].upper()}:{s['line_id']}",
+                'UPC': item.get('UPC'),
+                'BILL_NUMBER': s['bill'],
+                'BILL_SID': None,
+                'DOC_STORE_CODE': s['store'],
+                'SALE_DATE': pd.Timestamp(s['sale_date']),
+                'SALE_TIME': '12:00:00',
+                'CUSTOMER_SID': None,
+                'EMPLOYEE_SID': str(s['employee_sid']),
+                'EMPLOYEE_USERNAME': s['employee_username'],
+                'STORE_CODE': emps.get(s['employee_sid'], {}).get('STORE_CODE'),
+                'VENDOR_CODE': vendor,
+                'IS_JEWELRY': 1 if vendor in JEWELRY_VENDOR_CODES else 0,
+                'CATEGORY': item.get('CATEGORY'),
+                'DEPARTMENT': item.get('DEPARTMENT'),
+                'DISCOUNT_RATE': round(discount, 4),
+                'REVENUE_WITH_VAT': round(revenue * 1.1),
+                'REVENUE_BEFORE_VAT': round(revenue),
+                'QTY_SOLD': qty,
+            })
+        return rows
+
+    def _by_sid(self, sql: str, key: str, sids) -> Dict[int, Dict[str, Any]]:
+        """Run `sql` with `{key}` expanded to binds for `sids`; rows by SID."""
+        sids = sorted(int(x) for x in sids)
+        out: Dict[int, Dict[str, Any]] = {}
+        for start in range(0, len(sids), 500):
+            chunk = sids[start:start + 500]
+            ph = ', '.join(f':v{i}' for i in range(len(chunk)))
+            for r in self.execute_query(sql.format(**{key: ph}),
+                                        {f'v{i}': v for i, v in enumerate(chunk)}):
+                sid_col = 'ITEM_SID' if 'ITEM_SID' in r else 'EMPLOYEE_SID'
+                out[int(r[sid_col])] = r
+        return out
 
     def get_employee_info(self, store_code: str) -> List[Dict[str, Any]]:
         """

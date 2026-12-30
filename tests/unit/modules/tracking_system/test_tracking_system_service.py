@@ -1,5 +1,5 @@
 """Unit tests for TrackingSystemService — the employee-number gate."""
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from unittest.mock import MagicMock, patch
 
@@ -201,11 +201,31 @@ class TestReconciliationDeltas:
         cur.fetchall.side_effect = [
             [(690838565000149556, Decimal('266851.85'))],
             [(11, 2025, Decimal('-1500')), (11, None, Decimal('300'))],
+            [('slip', 900000000000000101, 2494, 'RWR', date(2026, 12, 20), 'RWR',
+              900000000000000202, 'SALES_TWO', 900000000000000303, Decimal('2'),
+              Decimal('38320370.37'), Decimal('30000000'))],
+            [],     # off-book sales
+            [],     # items not in Retail Pro
         ]
+        # The cursor is closed when its `with` block ends: every read is inside it.
+        closed = {'v': False}
+        conn.cursor.return_value.__exit__.side_effect = lambda *a: closed.update(v=True)
+
+        def execute(*a):
+            assert not closed['v'], 'read after the cursor was closed'
+        cur.execute.side_effect = execute
         with patch(CONN, return_value=conn):
             d = svc.reconciliation_deltas()
         assert d == {'out': {690838565000149556: 266851.85},
-                     'in': {(11, 2025): -1500.0, (11, None): 300.0}}
+                     'in': {(11, 2025): -1500.0, (11, None): 300.0},
+                     'converted': [{'source': 'slip', 'line_id': 900000000000000101,
+                                    'bill': 'SLIP-RWR-2494',
+                                    'sale_date': '2026-12-20', 'store': 'RWR',
+                                    'employee_sid': 900000000000000202,
+                                    'employee_username': 'SALES_TWO',
+                                    'item_sid': 900000000000000303, 'qty': 2.0,
+                                    'retail_ex_vat': 38320370.37, 'entered_revenue': 30000000.0}],
+                     'manual': []}
         sql = ' '.join(c.args[0] for c in cur.execute.call_args_list)
         assert 'entered_revenue - oracle_revenue' in sql
         assert 'entered_unit_cost - landed_unit_cost' in sql
