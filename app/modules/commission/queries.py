@@ -292,6 +292,33 @@ class CommissionQueries:
           AND d.invc_post_date <= TO_DATE(:end_date, 'YYYY-MM-DD HH24:MI:SS')
     """
 
+    # Converted sales (tracking_system 1.2.0) are sales Oracle does not
+    # have: a return to supplier, or a transfer into the hold store, that was
+    # really sold. They are added to
+    # ALL_SALES_DATA in the repository, and need from Oracle only what that
+    # query derives per line: the item's vendor code, category and department,
+    # and the salesperson's base store. `{item_sids}` / `{employee_sids}` are
+    # bind placeholder lists built in Python.
+    CONVERTED_SALE_ITEMS = """
+        SELECT
+            i.SID                                                                 as item_sid,
+            v.VEND_CODE                                                           as vendor_code,
+            SUBSTR(i.DESCRIPTION2, INSTR(i.DESCRIPTION2, '-', -1) + 1)            as category,
+            dep.D_LONG_NAME                                                       as department,
+            TO_CHAR(i.UPC)                                                        as upc
+        FROM INVN_SBS_ITEM i
+        LEFT JOIN VENDOR v ON v.SID = i.VEND_SID
+        LEFT JOIN DCS dep ON dep.SID = i.DCS_SID
+        WHERE i.SID IN ({item_sids})
+    """
+
+    CONVERTED_SALE_EMPLOYEES = """
+        SELECT emp.SID as employee_sid, s.STORE_CODE as store_code
+        FROM EMPLOYEE emp
+        LEFT JOIN STORE s ON emp.BASE_STORE_SID = s.SID
+        WHERE emp.SID IN ({employee_sids})
+    """
+
     # Customer Charge tender ledger for AR payable detection (CR #59).
     # Pulls every Charge tender event (positive sales + negative payments)
     # for any customer who has at least one Charge bill in the target month,

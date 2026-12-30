@@ -91,6 +91,11 @@ DATA_ROUTES = [
     ('get', '/api/v1/tracking-system/out/search?q=ab'),
     ('post', '/api/v1/tracking-system/out'),
     ('delete', '/api/v1/tracking-system/out/1'),
+    ('get', '/api/v1/tracking-system/out/converted'),
+    ('get', '/api/v1/tracking-system/out/converted/search?q=2055'),
+    ('get', '/api/v1/tracking-system/out/converted/options'),
+    ('post', '/api/v1/tracking-system/out/converted'),
+    ('delete', '/api/v1/tracking-system/out/converted/1'),
 ]
 
 
@@ -107,7 +112,8 @@ class TestDataRoutes:
             r = getattr(client, method)(url, headers=H)
         assert r.status_code == 403 and r.get_json()['code'] == 'LOCKED'
         for name in ('list_in', 'list_out', 'search_items', 'search_lines',
-                     'import_in', 'import_out', 'delete', 'lookup_upcs'):
+                     'import_in', 'import_out', 'delete', 'lookup_upcs',
+                     'list_converted', 'search_convertible', 'convert_options', 'import_converted'):
             getattr(svc, name).assert_not_called()
 
     def test_wiring(self, client, auth):
@@ -156,3 +162,74 @@ class TestCors:
         allowed = r.headers.get('Access-Control-Allow-Headers', '').lower()
         assert 'x-unlock-token' in allowed
         assert 'authorization' in allowed
+
+
+class TestConvertedRoutes:
+
+    def test_wiring(self, client, auth):
+        UH = {**H, 'X-Unlock-Token': 'u'}
+        with patch(SERVICE) as svc:
+            svc.verify_unlock.return_value = True
+            for name in ('list_converted', 'search_convertible', 'convert_options', 'import_converted', 'delete'):
+                getattr(svc, name).return_value = {'success': True}
+            assert client.get('/api/v1/tracking-system/out/converted', headers=UH).status_code == 200
+            client.get('/api/v1/tracking-system/out/converted/search?q=SLIP-RWR-2494', headers=UH)
+            client.get('/api/v1/tracking-system/out/converted/options', headers=UH)
+            client.post('/api/v1/tracking-system/out/converted', json={'lines': [1]}, headers=UH)
+            client.delete('/api/v1/tracking-system/out/converted/9', headers=UH)
+        svc.list_converted.assert_called_once_with()
+        svc.search_convertible.assert_called_once_with('SLIP-RWR-2494')
+        svc.convert_options.assert_called_once_with()
+        svc.import_converted.assert_called_once_with(7, [1])
+        svc.delete.assert_called_once_with('converted', 9)
+
+
+class TestNotInRetailProRoutes:
+
+    def test_wiring(self, client, auth):
+        UH = {**H, 'X-Unlock-Token': 'u'}
+        base = '/api/v1/tracking-system'
+        with patch(SERVICE) as svc:
+            svc.verify_unlock.return_value = True
+            for name in ('list_manual', 'manual_options', 'create_manual', 'update_manual',
+                         'delete_manual', 'list_offbook', 'search_offbook',
+                         'create_offbook_bill', 'delete_offbook_line'):
+                getattr(svc, name).return_value = {'success': True}
+            assert client.get(f'{base}/in/manual', headers=UH).status_code == 200
+            client.get(f'{base}/in/manual/options', headers=UH)
+            client.post(f'{base}/in/manual', json={'description': 'X'}, headers=UH)
+            client.put(f'{base}/in/manual/12', json={'description': 'Y'}, headers=UH)
+            client.delete(f'{base}/in/manual/12', headers=UH)
+            client.get(f'{base}/out/offbook', headers=UH)
+            client.get(f'{base}/out/offbook/search?q=M000012', headers=UH)
+            client.post(f'{base}/out/offbook', json={'lines': [1]}, headers=UH)
+            client.delete(f'{base}/out/offbook/4', headers=UH)
+        svc.list_manual.assert_called_once_with()
+        svc.manual_options.assert_called_once_with()
+        svc.create_manual.assert_called_once_with(7, {'description': 'X'})
+        svc.update_manual.assert_called_once_with(7, 12, {'description': 'Y'})
+        svc.delete_manual.assert_called_once_with(12)
+        svc.list_offbook.assert_called_once_with()
+        svc.search_offbook.assert_called_once_with('M000012')
+        svc.create_offbook_bill.assert_called_once_with(7, {'lines': [1]})
+        svc.delete_offbook_line.assert_called_once_with(4)
+
+    def test_a_sold_item_cannot_be_deleted_409(self, client, auth):
+        with patch(SERVICE) as svc:
+            svc.verify_unlock.return_value = True
+            svc.delete_manual.return_value = {'success': False, 'code': 'IN_USE', 'error': 'x'}
+            r = client.delete('/api/v1/tracking-system/in/manual/12',
+                              headers={**H, 'X-Unlock-Token': 'u'})
+        assert r.status_code == 409
+
+    @pytest.mark.parametrize('method,path', [
+        ('get', '/in/manual'), ('get', '/in/manual/options'), ('post', '/in/manual'),
+        ('put', '/in/manual/1'), ('delete', '/in/manual/1'), ('get', '/out/offbook'),
+        ('get', '/out/offbook/search?q=ab'), ('post', '/out/offbook'),
+        ('delete', '/out/offbook/1'),
+    ])
+    def test_locked_without_an_unlock(self, client, auth, method, path):
+        with patch(SERVICE) as svc:
+            svc.verify_unlock.return_value = False
+            r = getattr(client, method)(f'/api/v1/tracking-system{path}', headers=H)
+        assert r.status_code == 403

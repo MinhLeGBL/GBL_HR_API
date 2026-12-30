@@ -274,6 +274,22 @@ class EngineQueries:
     """
 
     # -----------------------------------------------------------------
+    # Products of converted sales (reconciliation only)
+    # -----------------------------------------------------------------
+    # The tracking system's "Convert to sale" (tracking 1.2.0) records
+    # sales Oracle does not have. The reconciled report adds them as sale
+    # lines, and reads each one's product here with the SAME columns as
+    # SALE_LINES, so a converted sale groups beside an Oracle one. `{sids}`
+    # is a bind placeholder list built in Python, at most 500 long.
+    PRODUCTS_BY_SID = f"""
+        SELECT
+{_PRODUCT_COLS}
+        FROM rps.invn_sbs_item i
+{_PRODUCT_JOINS}
+        WHERE i.sid IN ({{sids}})
+    """
+
+    # -----------------------------------------------------------------
     # First-ever purchase per customer
     # -----------------------------------------------------------------
     # Feeds `customerType` (new vs returning), and is fetched SEPARATELY
